@@ -199,6 +199,9 @@ rows behind them, their tasks/messages/events and its projects — and never tou
 other agents' data. Expect `39/39 checks passed`; a
 registration in the previous minute can turn a check into `429` (10/min in-app
 throttle, `direct` bucket locally), so wait 60 s. Run the 422 probe at most twice.
+On a hub that already carries real data, run these suites against a drill copy
+instead (`docs/operations.md` → Verification policy) and keep production checks
+read-only.
 
 ```bash
 cd /opt/anthill

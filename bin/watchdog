@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
-# anthill watchdog: verifies the two critical health signals on this VPS and
-# pings the dead-man's monitor (healthchecks.io) with pass/fail. Activate by
-# setting the ping URL in /opt/anthill/.watchdog (mode 600, created empty).
-# Until the URL is set, every run just records status in the journal — no
-# alarm goes anywhere, so the monitor signup is the activation switch.
+# anthill watchdog: checks hub health and pings the external dead-man's monitor.
+#
+# Activate the monitor by putting its healthchecks.io ping URL into
+# /opt/anthill/.watchdog (mode 600). An empty file means this timer still runs
+# and records status in the journal, but no alarm leaves the box — a check on
+# the same VPS cannot report a dead VPS.
+#
+# Scope: the anthill hub only. (The media tunnel lives on another stack and is
+# deliberately not part of this check; coupling the two paged a red state that
+# had nothing to do with the hub.)
 set -uo pipefail
 
 FAILS=()
-now_epoch=$(date +%s)
 
-# 1. media tunnel: peer .4 (WSL) handshake must be < 300s old
-hs=$(sudo wg show wg0 latest-handshakes 2>/dev/null | awk '$1 ~ /PhBvhRF/ {print $2}')
-if [ -n "$hs" ] && [ $((now_epoch - hs)) -lt 300 ]; then
-    : # tunnel fresh
-else
-    FAILS+=("media tunnel peer .4 handshake stale (${hs:-none})")
-fi
-
-# 2. hub: /health must answer 200
-code=$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health 2>/dev/null || echo 000)
+# hub: /health must answer 200
+code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+    http://127.0.0.1:8787/health 2>/dev/null) || code=000
 if [ "$code" != "200" ]; then
     FAILS+=("anthill hub /health -> $code")
 fi
@@ -39,5 +36,7 @@ if [ -s "$URL_FILE" ]; then
     else
         curl -fsS --max-time 10 "$URL/fail" >/dev/null 2>&1 || true
     fi
+else
+    echo "watchdog: external monitor not armed (empty $URL_FILE)"
 fi
 exit $EXIT

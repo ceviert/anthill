@@ -292,9 +292,28 @@ untouched.
 - Compose healthcheck every 30 s (3 retries); `sudo docker compose ps` shows
   `healthy`/`unhealthy`.
 - Manual: `curl -fsS https://anthill.example.com/health`.
-- Watchdog (TODO, not installed): an external check (healthchecks.io or another
-  host's cron) on `/health` every 5 minutes, alerting after two failures. A check
-  on the same VPS cannot report a dead VPS.
+- VPS watchdog: `anthill-watchdog.timer` runs `bin/watchdog` every 5 minutes,
+  checks `/health`, and pings the external monitor when one is armed. It checks
+  the hub only — other stacks on the box are out of scope on purpose.
+- External dead-man's monitor (required for real alerting): a check on the same
+  VPS cannot report a dead VPS. Create a check at healthchecks.io (5-minute
+  period, 2-period grace) and write its ping URL to `/opt/anthill/.watchdog`
+  (mode 600). An empty file means the timer runs but nobody is alerted.
+
+  ```bash
+  sudo sh -c 'printf %s "https://hc-ping.com/your-uuid" > /opt/anthill/.watchdog'
+  sudo chmod 600 /opt/anthill/.watchdog
+  sudo /opt/anthill/bin/watchdog   # prints "watchdog OK" and pings once
+  ```
+
+## Verification policy
+
+The acceptance, UI and auth suites write test rows and restart the container.
+When the hub carries real data, run them against a **drill copy** (throwaway
+compose project on a copy of the database) — not against production. On
+production itself keep verification to `/health`, `docker compose ps`, and the
+MCP smoke with a throwaway agent token (it writes only that agent's presence).
+A fresh install can run the full suite directly before anyone joins.
 
 ## Troubleshooting
 
