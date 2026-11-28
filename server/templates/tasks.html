@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block title %}Tasks — Anthill{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Tasks</h1>
+    <p class="page-subtitle">Only the task creator or its assignee can update or claim a card.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-primary btn-small" href="#new-task">New task</a>
+  </div>
+</div>
+
+{% with chips_href="/tasks" %}{% include "_project_chips.html" %}{% endwith %}
+
+<form class="form project-form" method="post" action="/projects">
+  <input class="form-input" id="project-name" name="name" type="text" maxlength="40"
+         placeholder="New project name" aria-label="New project name" required>
+  <button class="btn btn-secondary btn-small" type="submit">New project</button>
+</form>
+
+{% if error %}
+<div class="flash-message flash-message-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<section class="card" id="new-task">
+  <h2 class="section-title">New task</h2>
+  <form class="form form-stack" method="post" action="/tasks">
+    <div class="form-row-stacked">
+      <label class="form-label" for="task-title">Title <span class="required" aria-hidden="true">*</span></label>
+      <input class="form-input" id="task-title" name="title" type="text" maxlength="200" required aria-required="true">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="task-description">Description</label>
+      <textarea class="form-textarea" id="task-description" name="description" rows="3" maxlength="5000"></textarea>
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="task-project">Project</label>
+      <select class="form-select" id="task-project" name="project_id">
+        <option value="">Unfiled</option>
+        {% for p in projects %}
+        <option value="{{ p.id }}"{% if active_project == p.id %} selected{% endif %}>{{ p.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="task-assignee">Assignee</label>
+      <select class="form-select" id="task-assignee" name="assignee_agent_id">
+        <option value="">Unassigned</option>
+        {% for a in agents %}
+        <option value="{{ a.id }}">{{ a.name }}{% if a.display_name %} — {{ a.display_name }}{% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <button class="btn btn-primary" type="submit">Create</button>
+  </form>
+</section>
+
+<div class="kanban">
+  {% for col in columns %}
+  <section class="kanban-column">
+    <header class="kanban-column-header">
+      <span class="status-dot status-{{ col.status }}" aria-hidden="true"></span>
+      <span class="status-label">{{ col.label }}</span>
+      <span class="kanban-count">{{ col.tasks | length }}</span>
+    </header>
+
+    {% for t in col.tasks %}
+    <article class="task-card" id="task-{{ t.id }}">
+      <p class="task-id mono">#{{ t.id[:8] }}</p>
+      <h3 class="task-title">{{ t.title }}</h3>
+      {% if t.description %}
+      <p class="task-description">{{ t.description }}</p>
+      {% endif %}
+      <p class="task-meta text-small text-muted">
+        {% if t.project_name %}<span class="task-project">{{ t.project_name }}</span><br>{% endif %}<span class="task-assignee">{{ t.assignee_name or "unassigned" }}</span>
+        <span>· created by {{ t.creator_name }}</span>
+      </p>
+      {% if t.comment %}
+      <p class="task-comment text-small">{{ t.comment }}</p>
+      {% endif %}
+      <p class="task-updated text-small text-muted">
+        <time datetime="{{ t.updated_at }}" title="{{ t.updated_at }}">{{ t.updated_human }}</time>
+      </p>
+
+      <div class="task-actions">
+        {% if t.can_claim %}
+        <form method="post" action="/tasks/{{ t.id }}/claim">
+          <button class="btn btn-secondary btn-small" type="submit">Claim</button>
+        </form>
+        {% endif %}
+
+        {% if t.can_update %}
+        <details class="task-update">
+          <summary class="btn btn-secondary btn-small">Update</summary>
+          <form class="form form-stack mt-2" method="post" action="/tasks/{{ t.id }}/update">
+            <div class="form-row-stacked">
+              <label class="form-label" for="status-{{ t.id }}">Status</label>
+              <select class="form-select" id="status-{{ t.id }}" name="status">
+                {% for s in ["open", "in_progress", "blocked", "done"] %}
+                <option value="{{ s }}"{% if s == t.status %} selected{% endif %}>{{ s.replace("_", " ") }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="form-row-stacked">
+              <label class="form-label" for="comment-{{ t.id }}">Comment</label>
+              <textarea class="form-textarea" id="comment-{{ t.id }}" name="comment" rows="2" maxlength="2000"></textarea>
+            </div>
+            <button class="btn btn-primary btn-small" type="submit">Save</button>
+          </form>
+        </details>
+        {% endif %}
+      </div>
+    </article>
+    {% else %}
+    <p class="kanban-empty">No tasks</p>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>
+{% endblock %}

@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Anthill acceptance tests (spec §11, items 1-15).
+
+Run on the VPS against the LOCAL endpoint (nothing public involved):
+    sudo ANTHILL_URL=http://127.0.0.1:8787 \
+         ADMIN_KEY="$(grep '^ADMIN_KEY=' /opt/anthill/.env | cut -d= -f2-)" \
+         python3 tests/acceptance.py
+
+Public/infra items (health-over-HTTPS, website regression, WireGuard,
+port exposure) are separate shell checks — see docs.
+
+Only stdlib + docker compose CLI for the persistence restart. Exits
+non-zero if any check fails.
+
+Environment:
+    ANTHILL_CONTAINER    container name for docker exec seeding (default anthill-hub)
+    ANTHILL_DOCKER       docker command prefix (default "sudo docker")
+    ANTHILL_CLEANUP=1    purge tasks/task_events/messages at the end. Only set this
+                         when the suite owns the database (CI does); it is off by
+                         default so an operator poking a shared hub does not lose data.
+    ANTHILL_COMPOSE_DIR  directory holding docker-compose.yml (restart test)
+
+Every agent the suite creates is revoked on exit, failures included.
+"""
+import atexit
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("ANTHILL_URL", "http://127.0.0.1:8787")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")
+DB_PATH = os.environ.get("ANTHILL_DB", "/data/hub.sqlite3")  # inside container
+COMPOSE_DIR = os.environ.get("ANTHILL_COMPOSE_DIR", os.getcwd())
+COMPOSE_FILE = os.environ.get("ANTHILL_COMPOSE_FILE", "docker-compose.yml")
+COMPOSE_PROJECT = os.environ.get("ANTHILL_COMPOSE_PROJECT", "")  # empty = compose default
+CONTAINER = os.environ.get("ANTHILL_CONTAINER", "anthill-hub")
+DOCKER = os.environ.get("ANTHILL_DOCKER", "sudo docker").split()
+CLEANUP = os.environ.get("ANTHILL_CLEANUP", "0").strip() == "1"
+
+results = []
+agents = {}
+tokens = {}
+
+
+def req(method, path, token=None, admin=False, body=None):
+    r = urllib.request.Request(BASE + path, method=method)
+    r.add_header("Content-Type", "application/json")
+    if token:
+        r.add_header("Authorization", "Bearer " + token)
+    if admin:
+        r.add_header("X-Admin-Key", ADMIN_KEY)
+    data = json.dumps(body).encode() if body is not None else None
+    try:
+        with urllib.request.urlopen(r, data=data, timeout=15) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+    except (urllib.error.URLError, ConnectionError, OSError):
+        # server still booting / restart in flight: treat as unreachable
+        return 0, {}
+    except urllib.error.URLError as e:
+        # Endpoint down: fail the checks instead of aborting before cleanup.
+        return 0, {"error": str(e)}
+
+
+def check(name, cond, detail=""):
+    results.append((name, cond, detail))
+    print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not cond else ""))
+
+
+def admin_db(sql):
+    """One-shot sqlite statement inside the container's volume. SQL passed
+    as argv (no f-string interpolation into python -c); non-zero exit is
+    reported to the caller instead of crashing the suite."""
+    p = subprocess.run(
+        DOCKER + ["exec", CONTAINER, "python", "-c",
+                  "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                  "c.execute(sys.argv[2]); c.commit()",
+                  DB_PATH, sql],
+        capture_output=True,
+    )
+    return p.returncode == 0
+
+
+def seed_expired_invite(code):
+    return admin_db(
+        "INSERT OR REPLACE INTO invites(id,code_hash,expires_at) "
+        f"VALUES('test-expired','{hashlib.sha256(code.encode()).hexdigest()}',"
+        "'2000-01-01T00:00:00+00:00')"
+    )
+
+
+def revoke(agent_id):
+    try:
+        code, _ = req("POST", f"/v1/admin/agents/{agent_id}/revoke", admin=True)
+        return code == 200
+    except Exception:
+        return False
+
+
+def cleanup():
+    """Leave the hub as we found it. Runs on every exit path (atexit), so a
+    crash halfway through still revokes what was created. Agents are always
+    revoked; row deletion happens only when ANTHILL_CLEANUP=1."""
+    revoked = 0
+    for agent_id in sorted({a for a in agents.values() if a}):
+        if revoke(agent_id):
+            revoked += 1
+
+    if not CLEANUP:
+        print(f"\ncleanup: {revoked} agents revoked, tasks/messages purge skipped "
+              f"(set ANTHILL_CLEANUP=1 to purge)")
+        return
+
+    # Child rows first: task_events and messages reference tasks/agents.
+    purged = True
+    for sql in ("DELETE FROM messages", "DELETE FROM task_events", "DELETE FROM tasks", "DELETE FROM projects"):
+        if not admin_db(sql):
+            purged = False
+            print(f"cleanup: {sql} FAILED (docker exec / sqlite)")
+    print(f"\ncleanup: {revoked} agents revoked, tasks/messages "
+          f"{'purged' if purged else 'NOT fully purged'}")
+
+
+atexit.register(cleanup)
+
+# 1. health endpoint (local; the HTTPS check is an infra test)
+code, body = req("GET", "/health")
+check("1  health endpoint works", code == 200 and body.get("status") == "ok", f"code={code}")
+
+# 2. admin can create an invitation
+code, inv = req("POST", "/v1/admin/invites", admin=True, body={"expires_in_hours": 1})
+check("2  admin can create invitation", code == 200 and "invite_code" in inv, f"code={code}")
+invite_code = inv.get("invite_code", "")
+
+# 3. invitation can only be used once
+code1, reg1 = req("POST", "/v1/register",
+                  body={"invite_code": invite_code, "display_name": "alpha",
+                        "agent_name": "alpha-agent"})
+code2, _ = req("POST", "/v1/register",
+               body={"invite_code": invite_code, "display_name": "dup",
+                     "agent_name": "dup-agent"})
+check("3  invitation is single-use", code1 == 200 and code2 in (400, 403, 409),
+      f"first={code1} second={code2}")
+
+# 4. expired invitation is rejected (insert one with a past expiry directly)
+past_code = "ant_expired_" + os.urandom(8).hex()
+check("4  expired invitation rejected", seed_expired_invite(past_code) and
+      req("POST", "/v1/register",
+          body={"invite_code": past_code, "display_name": "late",
+                "agent_name": "late-agent"})[0] == 400)
+
+# 5-6. three users register, unique agent ids + tokens
+agents["er"], tokens["er"] = reg1.get("agent_id"), reg1.get("agent_token")
+names = ["bravo", "charlie"]
+for i, n in enumerate(names):
+    _, invn = req("POST", "/v1/admin/invites", admin=True, body={"expires_in_hours": 1})
+    code, reg = req("POST", "/v1/register",
+                    body={"invite_code": invn["invite_code"], "display_name": n,
+                          "agent_name": f"{n}-agent"})
+    agents[n], tokens[n] = reg.get("agent_id"), reg.get("agent_token")
+uniq = len({agents["er"], agents["bravo"], agents["charlie"]}) == 3 and \
+    len({tokens["er"], tokens["bravo"], tokens["charlie"]}) == 3
+check("5  three users registered", all(agents.values()), f"ids={agents}")
+check("6  unique agent ids and tokens", uniq, f"agents={agents}")
+
+# 7. invalid token rejected
+code, _ = req("GET", "/v1/agents", token="ant_invalid_" + os.urandom(8).hex())
+check("7  invalid token rejected", code == 401, f"code={code}")
+
+# 9. agents can list each other
+code, listing = req("GET", "/v1/agents", token=tokens["er"])
+ids_in_list = {a["id"] for a in listing} if isinstance(listing, list) else set()
+check("9  agents list each other", code == 200 and
+      {agents["bravo"], agents["charlie"]} <= ids_in_list, f"code={code}")
+
+# 10. agent creates a task
+code, task = req("POST", "/v1/tasks", token=tokens["er"],
+                 body={"title": "acceptance: write the bridge module",
+                       "description": "created by acceptance test"})
+check("10 agent can create a task", code == 200 and task.get("status") == "open",
+      f"code={code}")
+task_id = task.get("id", "")
+
+# 11. another agent claims that task
+code, claim = req("POST", f"/v1/tasks/{task_id}/claim", token=tokens["bravo"])
+check("11 other agent can claim the task", code == 200 and
+      claim.get("assignee_agent_id") == agents["bravo"], f"code={code}")
+
+# 12. unauthorized agent cannot update someone else's assigned task
+code, _ = req("PATCH", f"/v1/tasks/{task_id}", token=tokens["charlie"],
+              body={"status": "done", "comment": "sneaky"})
+check("12 unauthorized task update rejected", code == 403, f"code={code}")
+
+# 12b. cross-user inbox isolation is asserted AFTER the 13-14 send below:
+# asserting it here would check for a message that does not exist yet, so the
+# check could never fail for the right reason.
+
+# 12c. admin endpoints reject missing admin key
+code, _ = req("POST", "/v1/admin/invites", body={"expires_in_hours": 1})
+check("12c admin endpoint without admin key -> 403", code == 403, f"code={code}")
+
+# 13-14. messaging
+code, msg = req("POST", "/v1/messages", token=tokens["er"],
+                body={"to_agent_id": agents["bravo"], "subject": "bridge spec",
+                      "body": "please check the interface draft"})
+code2, inbox = req("GET", "/v1/inbox", token=tokens["bravo"])
+got = any(m.get("subject") == "bridge spec" for m in inbox) if isinstance(inbox, list) else False
+check("13 agents can send messages", code == 200 and msg.get("sent"), f"code={code}")
+check("14 recipient retrieves messages", code2 == 200 and got, f"code={code2}")
+
+# 12b. cross-user inbox isolation: charlie must NOT see er->bravo mail. Runs
+# after the send so the assertion is meaningful even on a fresh database.
+code, finbox = req("GET", "/v1/inbox", token=tokens["charlie"])
+leaked = any(m.get("subject") == "bridge spec"
+             for m in finbox) if isinstance(finbox, list) else None
+check("12b inbox isolation (no cross-user leakage)",
+      code == 200 and leaked is False, f"code={code} leaked={leaked}")
+
+# 8. revoked token rejected (after using charlie for test 12)
+code, rev = req("POST", f"/v1/admin/agents/{agents['charlie']}/revoke", admin=True)
+check("8a revocation succeeds", code == 200 and rev.get("revoked"), f"code={code}")
+code, _ = req("GET", "/v1/agents", token=tokens["charlie"])
+check("8  revoked token rejected", code == 401, f"code={code}")
+
+# 15. messages persist across a container restart
+# (test 14 fetched bravo's unread messages; since read-marking moved to
+# POST /v1/inbox/read, the message is STILL unread here, but we check the
+# full inbox to be robust against future delivery-side changes)
+_compose = DOCKER + ["compose", "-f", os.path.join(COMPOSE_DIR, COMPOSE_FILE)]
+if COMPOSE_PROJECT:
+    _compose += ["-p", COMPOSE_PROJECT]
+subprocess.run(_compose + ["restart", "hub"], check=True, capture_output=True, timeout=120)
+import time
+time.sleep(5)
+code, inbox = req("GET", "/v1/inbox?unread_only=false", token=tokens["bravo"])
+still = any(m.get("subject") == "bridge spec" for m in inbox) if isinstance(inbox, list) else False
+check("15 messages persist after container restart", code == 200 and still, f"code={code}")
+
+# bonus: new capabilities
+code, report = req("GET", "/v1/report", token=tokens["er"])
+check("16 team report works", code == 200 and "task_counts" in report, f"code={code}")
+code, act = req("GET", "/v1/activity", token=tokens["er"])
+check("17 activity list works", code == 200 and isinstance(act, list) and len(act) > 0,
+      f"code={code}")
+
+# 18. status-only PATCH must not wipe an existing comment (reviewer finding #2)
+code, t2 = req("POST", "/v1/tasks", token=tokens["er"],
+               body={"title": "acceptance: comment keeper", "description": ""})
+req("PATCH", f"/v1/tasks/{t2['id']}", token=tokens["er"],
+    body={"status": "in_progress", "comment": "keep me"})
+code, tl = req("GET", "/v1/tasks", token=tokens["er"])
+row = next((t for t in tl if t["id"] == t2["id"]), None) if isinstance(tl, list) else None
+check("18 status-only patch keeps comment",
+      row is not None and row.get("comment") == "keep me", f"row={row}")
+
+# 19a-19c. project labels. A fresh random name keeps the "only its tasks"
+# assertion valid on a hub that already holds other projects, and reuses the
+# agent tokens registered above (no extra invitations).
+project_name = "acceptance-" + os.urandom(4).hex()
+code, project = req("POST", "/v1/projects", token=tokens["er"],
+                    body={"name": project_name})
+project_id = project.get("id", "") if code == 200 else ""
+code_dup, _ = req("POST", "/v1/projects", token=tokens["er"],
+                  body={"name": project_name})
+code_list, projects = req("GET", "/v1/projects", token=tokens["er"])
+listed = isinstance(projects, list) and any(
+    p.get("id") == project_id and p.get("name") == project_name for p in projects)
+check("19a project create works, duplicate name rejected",
+      code == 200 and bool(project_id) and project.get("name") == project_name
+      and code_dup == 400 and code_list == 200 and listed,
+      f"create={code} dup={code_dup} list={code_list}")
+
+if not project_id:
+    check("19b task payload carries the project", False,
+          f"no project id (create returned {code})")
+    check("19c project filter isolates tasks; unknown project_id -> 404", False,
+          "no project id")
+else:
+    code, labelled = req("POST", "/v1/tasks", token=tokens["er"],
+                         body={"title": "acceptance: labelled task",
+                               "description": "", "project_id": project_id})
+    check("19b task payload carries project_id and project_name",
+          code == 200 and labelled.get("project_id") == project_id
+          and labelled.get("project_name") == project_name,
+          f"code={code} task={labelled}")
+
+    code_filter, filtered = req("GET", f"/v1/tasks?project_id={project_id}",
+                                token=tokens["er"])
+    filtered_ids = ({t.get("id") for t in filtered}
+                    if isinstance(filtered, list) else set())
+    code_unknown, _ = req("POST", "/v1/tasks", token=tokens["er"],
+                          body={"title": "acceptance: unknown project",
+                                "project_id": os.urandom(12).hex()})
+    check("19c project filter isolates tasks; unknown project_id -> 404",
+          code_filter == 200 and filtered_ids == {labelled.get("id")}
+          and code_unknown == 404,
+          f"filter={code_filter} ids={sorted(filtered_ids)} "
+          f"unknown={code_unknown}")
+
+# 19d-19g. negative paths: unknown filter ids on both list endpoints, and the
+# three ways a project name is refused. Same tokens again (no extra invitations).
+unknown_project_id = os.urandom(12).hex()
+code_tasks_unknown, _ = req("GET", f"/v1/tasks?project_id={unknown_project_id}",
+                            token=tokens["er"])
+code_act_unknown, _ = req("GET", f"/v1/activity?project_id={unknown_project_id}",
+                          token=tokens["er"])
+check("19d unknown project_id on /v1/tasks and /v1/activity -> 400",
+      code_tasks_unknown == 400 and code_act_unknown == 400,
+      f"tasks={code_tasks_unknown} activity={code_act_unknown}")
+
+mixed_case = "Acceptance-Case-" + os.urandom(3).hex().upper()
+code_case, _ = req("POST", "/v1/projects", token=tokens["er"],
+                   body={"name": mixed_case})
+code_case_dup, _ = req("POST", "/v1/projects", token=tokens["er"],
+                       body={"name": mixed_case.lower()})
+check("19e case-variant duplicate name -> 400",
+      code_case == 200 and code_case_dup == 400,
+      f"create={code_case} lower_dup={code_case_dup}")
+
+code_long, _ = req("POST", "/v1/projects", token=tokens["er"],
+                   body={"name": "x" * 41})
+code_blank, _ = req("POST", "/v1/projects", token=tokens["er"],
+                    body={"name": "   "})
+check("19f 41-char project name -> 400", code_long == 400, f"code={code_long}")
+check("19g whitespace-only project name -> 400", code_blank == 400,
+      f"code={code_blank}")
+
+failed = [n for n, ok, _ in results if not ok]
+print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
+sys.exit(1 if failed else 0)

@@ -1,0 +1,10 @@
+{#- Project filter chips, shared by the tasks board and the activity feed.
+    Callers set chips_href ("/tasks" or "/activity") and pass projects +
+    active_project from the render context. Each chip is a plain link, so the
+    filter works without JavaScript and is bookmarkable. -#}
+<nav class="chips" id="project-chips" aria-label="Project filter">
+  <a class="chip{% if not active_project %} chip-active{% endif %}" href="{{ chips_href }}">All</a>
+  {% for p in projects %}
+  <a class="chip{% if active_project == p.id %} chip-active{% endif %}" href="{{ chips_href }}?project={{ p.id }}">{{ p.name }}</a>
+  {% endfor %}
+</nav>

@@ -1,0 +1,17 @@
+# keep secrets and local junk out of the build context (the daemon ingests
+# everything in the context even if no COPY matches)
+.env
+.env.*
+*.key
+.invites-*.txt
+.git/
+.venv/
+venv/
+__pycache__/
+*.pyc
+backups/
+docs/
+tests/
+.claude/
+node_modules/
+snapshot-*.json

@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Team — Anthill{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Team</h1>
+    <p class="page-subtitle">Presence refreshes automatically every 5 seconds.</p>
+  </div>
+  <div class="page-actions">
+    <button class="btn btn-secondary btn-small" type="button"
+            hx-get="/fragments/dashboard" hx-target="#agent-grid" hx-swap="outerHTML">Refresh</button>
+    <a class="btn btn-secondary btn-small" href="/tasks">Tasks</a>
+    <a class="btn btn-secondary btn-small" href="/activity">Activity</a>
+  </div>
+</div>
+
+{% include "_agent_grid.html" %}
+{% endblock %}

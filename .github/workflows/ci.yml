@@ -1,0 +1,258 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: py_compile
+        run: python -m py_compile server/app.py client/server.py tests/*.py
+
+  compose:
+    name: Compose config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml with dummy values
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml config -q
+          echo "compose config valid"
+
+  templates:
+    name: Jinja templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install jinja2 only (pinned in server/requirements.txt)
+        run: python -m pip install --quiet "$(grep -i '^jinja2==' server/requirements.txt)"
+      - name: Compile every template
+        run: |
+          python - <<'PY'
+          import pathlib
+          import sys
+
+          from jinja2 import Environment, FileSystemLoader
+
+          root = pathlib.Path("server/templates")
+          env = Environment(loader=FileSystemLoader(str(root)))
+          failures = 0
+          for path in sorted(root.rglob("*.html")):
+              name = path.relative_to(root).as_posix()
+              try:
+                  env.get_template(name)
+              except Exception as exc:  # noqa: BLE001 - report every template
+                  failures += 1
+                  print(f"FAIL {name}: {exc}")
+              else:
+                  print(f"OK   {name}")
+          sys.exit(1 if failures else 0)
+          PY
+
+  integration:
+    name: Acceptance + UI + auth (fresh container)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate .env for the compose stack
+        run: |
+          ADMIN_KEY="$(openssl rand -hex 32)"
+          SESSION_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$SESSION_SECRET"
+          {
+            echo "ADMIN_KEY=$ADMIN_KEY"
+            echo "SESSION_SECRET=$SESSION_SECRET"
+            echo "PUBLIC_BASE_URL=http://localhost:8787"
+            echo "SESSION_HTTPS_ONLY=0"
+            echo "DATABASE_PATH=/data/hub.sqlite3"
+            echo "TRUST_PROXY_HEADERS=false"
+            # Three suites share one 60 s window, and with
+            # TRUST_PROXY_HEADERS=false every request is keyed on 127.0.0.1, so
+            # they also share one bucket each. Give both buckets headroom:
+            # auth_smoke alone spends ~20 login and ~3 registration requests.
+            echo "LOGIN_RATE_PER_MIN=60"
+            echo "REGISTER_RATE_PER_MIN=30"
+          } > .env
+          # Mask before export so the throwaway key never appears in logs.
+          echo "::add-mask::$ADMIN_KEY"
+          echo "ADMIN_KEY=$ADMIN_KEY" >> "$GITHUB_ENV"
+      - name: Build and start the stack
+        run: docker compose up -d --build
+      - name: Wait for http://127.0.0.1:8787/health (max 120s)
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8787/health; then
+              echo
+              echo "healthy after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "hub did not report healthy within 120s" >&2
+          exit 1
+      - name: Acceptance suite
+        run: |
+          ANTHILL_URL=http://127.0.0.1:8787 \
+          ANTHILL_COMPOSE_DIR="$PWD" \
+          ANTHILL_CONTAINER=anthill-hub \
+          ANTHILL_DOCKER=docker \
+          ANTHILL_CLEANUP=1 \
+          ADMIN_KEY="$ADMIN_KEY" \
+          python3 tests/acceptance.py
+      - name: UI smoke suite
+        run: |
+          ANTHILL_URL=http://127.0.0.1:8787 \
+          ANTHILL_CONTAINER=anthill-hub \
+          ANTHILL_DOCKER=docker \
+          ADMIN_KEY="$ADMIN_KEY" \
+          python3 tests/ui_smoke.py
+      - name: Pause before the auth suite
+        # auth_smoke spends ~20 login-bucket requests inside one minute and the
+        # login bucket is per IP: let the 60 s sliding window used by the suites
+        # above drain first, so the two do not compete for one budget.
+        run: sleep 10
+      - name: Auth smoke suite (runs last, it locks an account for 60 s)
+        run: |
+          ANTHILL_URL=http://127.0.0.1:8787 \
+          ANTHILL_CONTAINER=anthill-hub \
+          ANTHILL_DOCKER=docker \
+          ADMIN_KEY="$ADMIN_KEY" \
+          python3 tests/auth_smoke.py
+      - name: Container logs
+        if: always()
+        run: docker compose logs --tail=100
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  upgrade:
+    name: Upgrade (v0 volume -> migrations)
+    runs-on: ubuntu-latest
+    # Pin the compose project so the volume name is known before the stack
+    # starts: <project>_hub_data. Deriving it from the checkout directory name
+    # would work today and break whenever the workspace path changes.
+    env:
+      COMPOSE_PROJECT_NAME: anthill-ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate .env for the compose stack
+        run: |
+          ADMIN_KEY="$(openssl rand -hex 32)"
+          SESSION_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$SESSION_SECRET"
+          {
+            echo "ADMIN_KEY=$ADMIN_KEY"
+            echo "SESSION_SECRET=$SESSION_SECRET"
+            echo "PUBLIC_BASE_URL=http://localhost:8787"
+            echo "SESSION_HTTPS_ONLY=0"
+            echo "DATABASE_PATH=/data/hub.sqlite3"
+            echo "TRUST_PROXY_HEADERS=false"
+          } > .env
+          echo "::add-mask::$ADMIN_KEY"
+      - name: Seed a v0 database and put it in the compose volume
+        # tests/seed_v0.py parses the frozen v0 SCHEMA out of server/app.py and
+        # writes one user, one agent and one invite row with user_version=0.
+        # That file is installed into the exact volume compose will mount, so
+        # the stack starts on "data from before versioning existed".
+        #
+        # `docker volume create` yields a root-owned empty volume, so the mount
+        # point and the file are chowned to the app uid (10001): SQLite creates
+        # its -wal/-shm next to the file and needs the directory writable.
+        # The file goes in over stdin rather than a bind mount, which keeps the
+        # job free of host-path/SELinux surprises.
+        run: |
+          volume="${COMPOSE_PROJECT_NAME}_hub_data"
+          docker volume create "$volume"
+          mkdir -p .ci-seed
+          python3 tests/seed_v0.py .ci-seed/hub.sqlite3
+          docker run --rm -i -v "$volume":/data alpine:3.20 \
+            sh -c 'cat > /data/hub.sqlite3 && chown 10001:10001 /data /data/hub.sqlite3 && ls -ln /data' \
+            < .ci-seed/hub.sqlite3
+      - name: Build and start the stack on the v0 data
+        run: docker compose up -d --build
+      - name: Wait for http://127.0.0.1:8787/health (max 120s)
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8787/health; then
+              echo
+              echo "healthy after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "hub did not report healthy within 120s" >&2
+          exit 1
+      - name: Assert schema migrated to v2 and legacy rows survived
+        run: |
+          docker exec -i anthill-hub python - <<'PY'
+          import sqlite3
+
+          problems = []
+          con = sqlite3.connect("/data/hub.sqlite3")
+
+          version = con.execute("PRAGMA user_version").fetchone()[0]
+          if version != 2:
+              problems.append("user_version=%r, expected 2" % version)
+
+          user_cols = {row[1] for row in con.execute("PRAGMA table_info(users)")}
+          for column in ("username", "password_hash", "is_admin"):
+              if column not in user_cols:
+                  problems.append("users.%s missing" % column)
+
+          task_cols = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
+          if "project_id" not in task_cols:
+              problems.append("tasks.project_id missing")
+
+          projects = con.execute(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name='projects'"
+          ).fetchone()
+          if not projects:
+              problems.append("projects table missing")
+
+          for table, expected in (("users", 1), ("agents", 1), ("invites", 1)):
+              count = con.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+              if count != expected:
+                  problems.append("%s rows=%d, expected %d" % (table, count, expected))
+
+          user = con.execute(
+              "SELECT display_name, username, is_admin FROM users "
+              "WHERE id='111111111111111111111111'").fetchone()
+          if user is None:
+              problems.append("legacy user row is gone")
+          elif user != ("Legacy User", None, 0):
+              problems.append("legacy user row changed: %r" % (user,))
+
+          agent = con.execute(
+              "SELECT name FROM agents WHERE id='222222222222222222222222'").fetchone()
+          if agent is None or agent[0] != "legacy-agent":
+              problems.append("legacy agent row is gone or changed: %r" % (agent,))
+
+          con.close()
+          for problem in problems:
+              print("FAIL " + problem)
+          if problems:
+              raise SystemExit(1)
+          print("OK user_version=2, credential columns present, legacy rows intact")
+          PY
+      - name: Container logs
+        if: always()
+        run: docker compose logs --tail=100
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

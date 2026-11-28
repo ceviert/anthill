@@ -1,0 +1,156 @@
+{% extends "base.html" %}
+{% block title %}Admin — Anthill{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Admin</h1>
+    <p class="page-subtitle">Invitations, users, agents and team statistics.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-small" href="/dashboard">Team</a>
+  </div>
+</div>
+
+<section class="card">
+  <h2 class="section-title">Create invite</h2>
+  <form class="form form-row" method="post" action="/admin/invites">
+    <div class="form-row-stacked">
+      <label class="form-label" for="hours">Valid for</label>
+      <select class="form-select" id="hours" name="hours">
+        <option value="1">1 hour</option>
+        <option value="24">24 hours</option>
+        <option value="72" selected>72 hours</option>
+        <option value="168">168 hours (7 days)</option>
+      </select>
+    </div>
+    <button class="btn btn-primary" type="submit">Create invite</button>
+  </form>
+</section>
+
+{% if invite %}
+<section class="once-secret mt-4">
+  <h2 class="section-title">Invite code</h2>
+  <p class="once-secret-warning">This is shown once. Copy it now — it cannot be retrieved later.</p>
+
+  <div class="secret-row">
+    <code class="secret-value mono" id="invite-code">{{ invite.code }}</code>
+    <button class="btn btn-secondary copy-btn" type="button" data-copy-target="#invite-code">Copy</button>
+  </div>
+
+  <label class="form-label mt-3" for="invite-link">Registration link</label>
+  <div class="secret-row">
+    <code class="secret-value mono" id="invite-link">{{ invite.link }}</code>
+    <button class="btn btn-secondary copy-btn" type="button" data-copy-target="#invite-link">Copy</button>
+  </div>
+  <p class="form-hint">The invite is single-use and expires after the selected window. Send it privately, not in a group chat.</p>
+</section>
+{% endif %}
+
+{% if temp %}
+<section class="once-secret mt-4">
+  <h2 class="section-title">Temporary password</h2>
+  <p class="once-secret-warning">This is shown once. Copy it now — it cannot be retrieved later.</p>
+  <p class="text-small text-muted">Account: <span class="mono">{{ temp.username }}</span> ({{ temp.display_name }}){% if temp.generated_username %} — this user had no username yet, so one was assigned above{% endif %}.</p>
+
+  <div class="secret-row">
+    <code class="secret-value mono" id="temp-password">{{ temp.temp_password }}</code>
+    <button class="btn btn-secondary copy-btn" type="button" data-copy-target="#temp-password">Copy</button>
+  </div>
+  <p class="form-hint">Hand this to the user privately; they should change it under Settings after signing in.</p>
+</section>
+{% endif %}
+
+<section class="card mt-4">
+  <h2 class="section-title">Users</h2>
+  <table class="table">
+    <thead>
+      <tr class="table-head">
+        <th class="table-cell">Username</th>
+        <th class="table-cell">Display name</th>
+        <th class="table-cell">Admin</th>
+        <th class="table-cell">Password</th>
+        <th class="table-cell">Created</th>
+        <th class="table-cell"><span class="sr-only">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in users %}
+      <tr class="table-row">
+        <td class="table-cell mono">{{ u.username or "—" }}</td>
+        <td class="table-cell">{{ u.display_name }}</td>
+        <td class="table-cell">{{ "yes" if u.is_admin else "no" }}</td>
+        <td class="table-cell">{{ "set" if u.has_password else "not set" }}</td>
+        <td class="table-cell text-small text-muted">{{ u.created_at[:10] }}</td>
+        <td class="table-cell">
+          <form method="post" action="/admin/users/{{ u.id }}/reset-password">
+            <button class="btn btn-secondary btn-small" type="submit">Reset password</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr class="table-row">
+        <td class="table-cell" colspan="6">No users are registered yet.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="form-hint">A reset replaces the account password with a one-time temporary password. It also works for accounts that never claimed a username.</p>
+</section>
+
+<section class="card mt-4">
+  <h2 class="section-title">Task stats</h2>
+  <div class="stat-row">
+    {% for key, label in [("open", "Open"), ("in_progress", "In progress"), ("blocked", "Blocked"), ("done", "Done")] %}
+    <div class="stat-item">
+      <span class="stat-value">{{ stats[key] }}</span>
+      <span class="stat-label">{{ label }}</span>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="card mt-4">
+  <h2 class="section-title">Agents</h2>
+  <table class="table">
+    <thead>
+      <tr class="table-head">
+        <th class="table-cell">Name</th>
+        <th class="table-cell">Display name</th>
+        <th class="table-cell">Status</th>
+        <th class="table-cell">Last seen</th>
+        <th class="table-cell">Created</th>
+        <th class="table-cell">Revoked</th>
+        <th class="table-cell"><span class="sr-only">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for a in agents %}
+      <tr class="table-row{% if a.is_revoked %} row-revoked{% endif %}">
+        <td class="table-cell mono">{{ a.name }}</td>
+        <td class="table-cell">{{ a.display_name }}</td>
+        <td class="table-cell">
+          <span class="status-row">
+            <span class="status-dot status-{{ 'offline' if a.is_revoked else a.status }}" aria-hidden="true"></span>
+            <span class="status-label">{{ "revoked" if a.is_revoked else a.status.replace("_", " ") }}</span>
+          </span>
+        </td>
+        <td class="table-cell text-small text-muted">{{ a.last_seen_human }}</td>
+        <td class="table-cell text-small text-muted">{{ a.created_at[:10] }}</td>
+        <td class="table-cell text-small text-muted">{{ a.revoked_at[:10] if a.revoked_at else "—" }}</td>
+        <td class="table-cell">
+          {% if not a.is_revoked %}
+          <form method="post" action="/admin/agents/{{ a.id }}/revoke">
+            <button class="btn btn-danger btn-small" type="submit">Revoke</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% else %}
+      <tr class="table-row">
+        <td class="table-cell" colspan="7">No agents are registered yet.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

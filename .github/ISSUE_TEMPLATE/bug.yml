@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a defect in the hub, the MCP adapter, or the deployment files
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste tokens, invitation codes, admin keys, or message contents.
+        Security issues belong in a private advisory, not in a public issue.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Observed behavior, including the endpoint or MCP tool involved.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: deployment
+    attributes:
+      label: How it is deployed
+      description: Docker and Compose versions, and whether it runs locally or behind the reverse proxy.
+      placeholder: |
+        docker --version
+        docker compose version
+        single container anthill-hub, bound to 127.0.0.1:8787
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant excerpt of `docker compose logs`, with secrets removed.
+      render: shell
+    validations:
+      required: false

@@ -1,0 +1,1843 @@
+"""Anthill — agent hub (REST core).
+
+Invite-only multi-agent coordination service. Agents authenticate with
+individual bearer tokens; admin actions require X-Admin-Key. Humans sign in
+to the browser UI with a username + password (scrypt, stdlib only) that is
+attached to their user row; the admin key stays as break-glass. SQLite is the
+only store — single container, single worker, WAL mode.
+
+Schema history lives in MIGRATIONS: SCHEMA is the frozen v0 baseline
+(CREATE TABLE IF NOT EXISTS) and every later change is a versioned,
+transactional migration driven by PRAGMA user_version. init_db() always runs
+both, so a fresh install and an upgraded install take the same code path.
+
+Concurrency notes (the two places where races matter):
+- invite redemption and task claiming run inside BEGIN IMMEDIATE
+  transactions AND use guarded UPDATEs (re-checked in the WHERE clause),
+  so double-redemption / double-claim are rejected by rowcount, not by
+  a stale SELECT.
+"""
+import gzip
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+import tarfile
+import time as _time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import Body, Depends, FastAPI, Form, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field, ValidationError
+from starlette.middleware.sessions import SessionMiddleware
+
+DB = os.getenv("DATABASE_PATH", "/data/hub.sqlite3")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
+# Signs the browser session cookie. Unlike ADMIN_KEY there is no "empty is
+# fine" mode: a predictable session key would let anyone mint an agent (or
+# admin) session, so refuse to start.
+SESSION_SECRET = os.getenv("SESSION_SECRET", "")
+if not SESSION_SECRET:
+    raise RuntimeError("Set SESSION_SECRET to a long random value before starting the hub")
+# The public deployment terminates TLS at the proxy; the cookie is marked
+# Secure there. Plain-HTTP local runs (tests, curl on 127.0.0.1) set
+# SESSION_HTTPS_ONLY=0 so the browser/cookiejar will still send it.
+SESSION_HTTPS_ONLY = os.getenv("SESSION_HTTPS_ONLY", "1") != "0"
+# Public URL used in generated config snippets and invite links. For a local
+# trial this default is fine; in production set it to your https:// domain.
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8787").rstrip("/")
+# An agent that has not sent anything (heartbeat or authed request) for
+# this long is reported as offline, regardless of its self-reported status.
+OFFLINE_AFTER_SECONDS = int(os.getenv("OFFLINE_AFTER_SECONDS", "300"))
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def db(immediate: bool = False):
+    con = sqlite3.connect(DB, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    if immediate:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS invites(
+  id TEXT PRIMARY KEY, code_hash TEXT UNIQUE NOT NULL,
+  expires_at TEXT NOT NULL, used_at TEXT
+);
+CREATE TABLE IF NOT EXISTS users(
+  id TEXT PRIMARY KEY, display_name TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agents(
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'idle', current_task TEXT,
+  last_seen TEXT, created_at TEXT NOT NULL, revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS tasks(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+  status TEXT NOT NULL, created_by TEXT NOT NULL REFERENCES agents(id),
+  assignee TEXT REFERENCES agents(id), created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL, comment TEXT
+);
+CREATE TABLE IF NOT EXISTS task_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  agent_id TEXT NOT NULL REFERENCES agents(id),
+  kind TEXT NOT NULL,           -- created | claimed | status | comment
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT PRIMARY KEY, sender TEXT NOT NULL REFERENCES agents(id),
+  recipient TEXT NOT NULL REFERENCES agents(id), subject TEXT NOT NULL,
+  body TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient, read_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE INDEX IF NOT EXISTS idx_events_task ON task_events(task_id, id);
+"""
+
+# SCHEMA above is the FROZEN v0 baseline and must never change again: it is
+# what an install created before versioning existed already has. Every later
+# schema change is a numbered migration. Versions must be strictly
+# increasing; each migration runs in its own transaction together with the
+# PRAGMA user_version bump, so a failure leaves the DB at the previous
+# version instead of half-migrated.
+#
+# A fresh install starts at user_version=0 and replays the whole history, so
+# it ends on exactly the same schema as an upgraded install.
+MIGRATIONS: list[tuple[int, list[str]]] = [
+    # 1: marker only. Exists so the runner has a real no-op step to exercise.
+    (1, []),
+    # 2: human login (username/password, admin role) and the projects table.
+    (2, [
+        "ALTER TABLE users ADD COLUMN username TEXT",
+        "ALTER TABLE users ADD COLUMN password_hash TEXT",
+        "ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0",
+        # Partial index: legacy rows (and never-claimed accounts) stay NULL.
+        "CREATE UNIQUE INDEX idx_users_username ON users(username) "
+        "WHERE username IS NOT NULL",
+        "CREATE TABLE projects("
+        "id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
+        "ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id)",
+    ]),
+]
+LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0] if MIGRATIONS else 0
+
+
+def _run_migrations(con: sqlite3.Connection) -> None:
+    """Apply every migration newer than PRAGMA user_version, one transaction
+    each. The connection must be in autocommit mode (isolation_level=None) so
+    BEGIN/COMMIT are explicit here."""
+    current = con.execute("PRAGMA user_version").fetchone()[0]
+    if current > LATEST_SCHEMA_VERSION:
+        # A newer build already wrote this DB; guessing is worse than failing.
+        raise RuntimeError(
+            f"Database schema version {current} is newer than this build "
+            f"supports ({LATEST_SCHEMA_VERSION}); upgrade the application")
+    for version, statements in MIGRATIONS:
+        if version <= current:
+            continue
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in statements:
+                con.execute(statement)
+            # Version is an int from MIGRATIONS, never user input; PRAGMA
+            # does not accept bound parameters.
+            con.execute(f"PRAGMA user_version={int(version)}")
+            con.execute("COMMIT")
+        except Exception:
+            # BEGIN IMMEDIATE can itself fail (lock contention), leaving no
+            # transaction to roll back. A failing ROLLBACK there would raise
+            # "cannot rollback - no transaction is active" and mask the real
+            # error, so ignore rollback failures and re-raise the original.
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        current = version
+    final = con.execute("PRAGMA user_version").fetchone()[0]
+    if final != LATEST_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Migration self-check failed: user_version={final}, "
+            f"expected {LATEST_SCHEMA_VERSION}")
+
+
+def init_db():
+    os.makedirs(os.path.dirname(DB) or ".", exist_ok=True)
+    con = sqlite3.connect(DB, timeout=10, isolation_level=None)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.executescript(SCHEMA)  # no-op on an existing install
+        _run_migrations(con)
+    finally:
+        con.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="Anthill — agent hub", version="0.1.0", lifespan=lifespan)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "templates"))
+# Asset cache-busting: hash the static files at startup so every deploy
+# produces fresh URLs and no browser/edge can serve a stale stylesheet.
+_static_hash = hashlib.md5()
+for _asset in ("app.css", "htmx.min.js", "copy.js", "register.js"):
+    _p = os.path.join(BASE_DIR, "static", _asset)
+    if os.path.exists(_p):
+        with open(_p, "rb") as _f:
+            _static_hash.update(_f.read())
+templates.env.globals["static_v"] = _static_hash.hexdigest()[:8]
+app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    # Cookie lifetime is the MAXIMUM (remember-me); sessions without
+    # remember-me are cut to 12h inside _web_agent via the stored iat.
+    max_age=30 * 24 * 60 * 60,
+    https_only=SESSION_HTTPS_ONLY,
+    same_site="lax",
+)
+HTML_CSP = (
+    "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; "
+    "connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    # Every HTML page gets a no-referrer policy (invite codes and agent tokens
+    # appear in URLs/bodies) and a CSP that forbids inline script and CDNs.
+    # no-store is set on all HTML (pages and fragments): they are cheap to
+    # regenerate and session-gated content must never be cached.
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        # Static assets must revalidate: deploys otherwise serve stale CSS/JS
+        # from the CF edge and browsers for hours (observed 2026-11-28).
+        response.headers["Cache-Control"] = "no-cache"
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers.setdefault("Content-Security-Policy", HTML_CSP)
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+# --- human credentials --------------------------------------------------------
+# Passwords use hashlib.scrypt from the stdlib: no extra dependency, and the
+# stored string carries its own parameters so a future cost bump can still
+# verify old hashes. Format:
+#   scrypt$n=16384,r=8,p=1$<salt_hex>$<hash_hex>
+USERNAME_RE = re.compile(r"^[a-z0-9_]{3,32}$")
+SCRYPT_N, SCRYPT_R, SCRYPT_P = 16384, 8, 1
+SCRYPT_DKLEN = 32
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+MIN_PASSWORD_LEN, MAX_PASSWORD_LEN = 8, 128
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(
+        password.encode(), salt=salt, n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P,
+        dklen=SCRYPT_DKLEN, maxmem=SCRYPT_MAXMEM)
+    return (f"scrypt$n={SCRYPT_N},r={SCRYPT_R},p={SCRYPT_P}"
+            f"${salt.hex()}${derived.hex()}")
+
+
+def _verify_password(password: str, stored: Optional[str]) -> bool:
+    if not stored or not password:
+        return False
+    try:
+        scheme, params, salt_hex, hash_hex = stored.split("$")
+        if scheme != "scrypt":
+            return False
+        fields = dict(p.split("=", 1) for p in params.split(","))
+        n, r, p = int(fields["n"]), int(fields["r"]), int(fields["p"])
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+    except (ValueError, KeyError):
+        return False
+    try:
+        derived = hashlib.scrypt(
+            password.encode(), salt=salt, n=n, r=r, p=p,
+            dklen=len(expected), maxmem=SCRYPT_MAXMEM)
+    except ValueError:
+        return False
+    return hmac.compare_digest(derived, expected)
+
+
+# Verified against on unknown usernames so a miss costs the same wall-clock
+# time as a wrong password and does not leak account existence.
+_DUMMY_PASSWORD_HASH = _hash_password(secrets.token_urlsafe(16))
+
+
+def _validate_username(username: str) -> str:
+    if not USERNAME_RE.match(username or ""):
+        raise HTTPException(
+            400, "Username must be 3-32 characters: lowercase letters, "
+                 "digits or underscore")
+    return username
+
+
+def _validate_password(password: str) -> str:
+    if not isinstance(password, str) or not (
+            MIN_PASSWORD_LEN <= len(password) <= MAX_PASSWORD_LEN):
+        raise HTTPException(
+            400, f"Password must be {MIN_PASSWORD_LEN}-{MAX_PASSWORD_LEN} "
+                 "characters")
+    return password
+
+
+def _user_by_username(username: str) -> Optional[dict]:
+    with db() as c:
+        row = c.execute(
+            "SELECT id, username, display_name, password_hash, is_admin "
+            "FROM users WHERE username=?", (username,)).fetchone()
+    return dict(row) if row else None
+
+
+def current_agent(authorization: Optional[str] = Header(default=None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing bearer token")
+    token = authorization[7:].strip()
+    row = _agent_by_token(token)
+    if not row:
+        raise HTTPException(401, "Invalid or revoked token")
+    with db() as c:
+        # presence: refresh last_seen at most once per minute (reads stay reads)
+        c.execute(
+            "UPDATE agents SET last_seen=? WHERE id=? "
+            "AND (last_seen IS NULL OR last_seen < ?)",
+            (now(), row["id"],
+             (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()),
+        )
+    return row
+
+
+def admin_check(x_admin_key: Optional[str] = Header(default=None)):
+    # bytes comparison: str compare_digest raises TypeError on non-ASCII
+    if not ADMIN_KEY or not secrets.compare_digest(
+            (x_admin_key or "").encode(), ADMIN_KEY.encode()):
+        raise HTTPException(403, "Invalid admin key")
+
+
+# --- shared state operations -------------------------------------------------
+# The REST API and the browser UI both call these helpers, so the UI inherits
+# exactly the API's validation and authorization rules instead of re-deriving
+# them. Helpers raise HTTPException on refusal; the UI catches it and renders
+# a message instead of a JSON error.
+
+def _agent_by_token(token: str) -> Optional[dict]:
+    with db() as c:
+        row = c.execute(
+            "SELECT id,user_id,name FROM agents WHERE token_hash=? AND revoked_at IS NULL",
+            (digest(token),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _create_invite(expires_in_hours: int) -> dict:
+    code = "ant_" + secrets.token_urlsafe(24)
+    invite_id = secrets.token_hex(12)
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=expires_in_hours)).isoformat()
+    with db() as c:
+        c.execute("INSERT INTO invites(id,code_hash,expires_at) VALUES(?,?,?)",
+                  (invite_id, digest(code), expiry))
+    return {"invite_code": code, "expires_at": expiry, "single_use": True}
+
+
+def _register_agent(invite_code: str, display_name: str, agent_name: str,
+                    username: Optional[str] = None,
+                    password: Optional[str] = None) -> dict:
+    # Username/password are optional: the API path stays usable for agents
+    # that only ever speak bearer tokens. Both or neither.
+    username = (username or "").strip() or None
+    if (username is None) != (not password):
+        raise HTTPException(400, "Provide both a username and a password, or neither")
+    password_hash = None
+    if username:
+        _validate_username(username)
+        _validate_password(password)
+        # Hash outside the write transaction: scrypt takes ~50ms and
+        # BEGIN IMMEDIATE should not hold the DB lock for it.
+        password_hash = _hash_password(password)
+
+    user_id, agent_id = secrets.token_hex(12), secrets.token_hex(12)
+    token = "ant_" + secrets.token_urlsafe(32)
+    try:
+        with db(immediate=True) as c:
+            invite = c.execute(
+                "SELECT id,expires_at,used_at FROM invites WHERE code_hash=?",
+                (digest(invite_code),)
+            ).fetchone()
+            if not invite:
+                raise HTTPException(400, "Invitation is invalid, expired, or already used")
+            if invite["used_at"] or datetime.fromisoformat(invite["expires_at"]) < datetime.now(timezone.utc):
+                raise HTTPException(400, "Invitation is invalid, expired, or already used")
+            # Guarded update: the WHERE clause re-checks used_at under the write
+            # lock, so a concurrent registration with the same code loses here.
+            cur = c.execute(
+                "UPDATE invites SET used_at=? WHERE id=? AND used_at IS NULL",
+                (now(), invite["id"])
+            )
+            if cur.rowcount != 1:
+                raise HTTPException(400, "Invitation already used")
+            if username and c.execute("SELECT 1 FROM users WHERE username=?",
+                                      (username,)).fetchone():
+                raise HTTPException(400, "Username is already taken")
+            c.execute("""INSERT INTO users(id,display_name,created_at,username,password_hash)
+              VALUES(?,?,?,?,?)""", (user_id, display_name, now(), username, password_hash))
+            c.execute("""INSERT INTO agents
+              (id,user_id,name,token_hash,status,last_seen,created_at)
+              VALUES(?,?,?,?,?,?,?)""",
+              (agent_id, user_id, agent_name, digest(token), "idle", now(), now()))
+    except sqlite3.IntegrityError:
+        # Lost a race on the unique username index: the transaction rolled
+        # back, so the invite is still redeemable.
+        raise HTTPException(400, "Username is already taken")
+    return {"user_id": user_id, "agent_id": agent_id, "agent_token": token,
+            "username": username,
+            "warning": "Token is shown once. Store it securely."}
+
+
+def _list_agents() -> list[dict]:
+    with db() as c:
+        rows = c.execute("""
+          SELECT a.id, a.name, u.display_name,
+                 CASE WHEN a.last_seen IS NULL
+                           OR (julianday('now') - julianday(a.last_seen)) * 86400.0 > ?
+                      THEN 'offline' ELSE a.status END AS status,
+                 a.current_task, a.last_seen,
+                 -- Project of the newest in_progress task this agent claimed.
+                 -- current_task is free text from the heartbeat, so the label
+                 -- has to come from the tasks table, not from that string.
+                 -- LEFT JOIN: an unfiled in_progress task yields NULL here
+                 -- instead of falling back to an older labelled one.
+                 (SELECT p.name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id
+                  WHERE t.assignee=a.id AND t.status='in_progress'
+                  ORDER BY t.updated_at DESC LIMIT 1) AS project_name
+          FROM agents a JOIN users u ON u.id=a.user_id
+          WHERE a.revoked_at IS NULL ORDER BY a.created_at
+        """, (OFFLINE_AFTER_SECONDS,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --- project labels -----------------------------------------------------------
+# Projects are organizational only. No memberships, no per-project visibility,
+# no authz change: everyone who can see the board sees every project, exactly
+# as before. The table shipped (empty) with migration 2; unfiled tasks are the
+# normal default state.
+
+PROJECT_NAME_MAX = 40
+PROJECT_EXISTS_MESSAGE = "A project with that name already exists"
+
+
+def _validate_project_name(name: Optional[str]) -> str:
+    cleaned = (name or "").strip()
+    if not 1 <= len(cleaned) <= PROJECT_NAME_MAX:
+        raise HTTPException(
+            400, f"Project name must be 1-{PROJECT_NAME_MAX} characters")
+    return cleaned
+
+
+def _create_project(name: Optional[str]) -> dict:
+    cleaned = _validate_project_name(name)
+    project_id = secrets.token_hex(12)
+    with db(immediate=True) as c:
+        # Case-insensitive uniqueness is enforced here, not by an index: the
+        # shipped UNIQUE(name) is case-sensitive. BEGIN IMMEDIATE serializes
+        # writers, so this read-then-insert cannot race with another create.
+        # Scope of "case-insensitive" is ASCII: casefold() is locale-agnostic,
+        # so it does NOT fold Turkish dotted-I ('İstanbul'.casefold() !=
+        # 'istanbul'.casefold()) and such variants can coexist as separate
+        # projects; conversely 'ß' folds to 'ss' and is treated as a duplicate.
+        wanted = cleaned.casefold()
+        for row in c.execute("SELECT name FROM projects"):
+            if row["name"].casefold() == wanted:
+                raise HTTPException(400, PROJECT_EXISTS_MESSAGE)
+        try:
+            c.execute("INSERT INTO projects(id,name,created_at) VALUES(?,?,?)",
+                      (project_id, cleaned, now()))
+        except sqlite3.IntegrityError:  # exact duplicate: UNIQUE(name) backstop
+            raise HTTPException(400, PROJECT_EXISTS_MESSAGE)
+    return {"id": project_id, "name": cleaned}
+
+
+def _list_projects() -> list[dict]:
+    """Every project plus per-status task counts, ordered by name.
+
+    Not scoped by caller: labels are organizational, so any authenticated agent
+    (or signed-in human) sees the whole list."""
+    with db() as c:
+        rows = c.execute("""
+          SELECT p.id, p.name,
+                 SUM(CASE WHEN t.status='open' THEN 1 ELSE 0 END) AS open,
+                 SUM(CASE WHEN t.status='in_progress' THEN 1 ELSE 0 END) AS in_progress,
+                 SUM(CASE WHEN t.status='blocked' THEN 1 ELSE 0 END) AS blocked,
+                 SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done
+          FROM projects p LEFT JOIN tasks t ON t.project_id=p.id
+          GROUP BY p.id ORDER BY p.name COLLATE NOCASE, p.id
+        """).fetchall()
+    return [{"id": r["id"], "name": r["name"],
+             "task_counts": {s: r[s] or 0 for s in
+                             ("open", "in_progress", "blocked", "done")}}
+            for r in rows]
+
+
+def _project_name(con: sqlite3.Connection, project_id: str) -> Optional[str]:
+    row = con.execute("SELECT name FROM projects WHERE id=?",
+                      (project_id,)).fetchone()
+    return row["name"] if row else None
+
+
+def _create_task(agent_id: str, title: str, description: str,
+                 assignee_agent_id: Optional[str],
+                 project_id: Optional[str] = None) -> dict:
+    project_id = (project_id or "").strip() or None
+    task_id = secrets.token_hex(12)
+    with db(immediate=True) as c:
+        if assignee_agent_id:
+            exists = c.execute("SELECT id FROM agents WHERE id=? AND revoked_at IS NULL",
+                               (assignee_agent_id,)).fetchone()
+            if not exists:
+                raise HTTPException(404, "Assignee not found")
+        project_name = None
+        if project_id:
+            project_name = _project_name(c, project_id)
+            if project_name is None:
+                raise HTTPException(404, "Project not found")
+        c.execute("""INSERT INTO tasks
+          (id,title,description,status,created_by,assignee,created_at,updated_at,project_id)
+          VALUES(?,?,?,?,?,?,?,?,?)""",
+          (task_id, title, description, "open", agent_id,
+           assignee_agent_id, now(), now(), project_id))
+        c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
+          VALUES(?,?,?,?,?)""",
+          (task_id, agent_id, "created",
+           assignee_agent_id or None, now()))
+    return {"id": task_id, "status": "open",
+            "project_id": project_id, "project_name": project_name}
+
+
+def _list_tasks(status: Optional[str] = None,
+                project_id: Optional[str] = None) -> list[dict]:
+    if status and status not in ("open", "in_progress", "blocked", "done"):
+        raise HTTPException(400, "Invalid status")
+    project_id = (project_id or "").strip() or None
+    with db() as c:
+        # An unknown project id is an error, not an empty page: it catches
+        # stale links and typo'd filters instead of silently hiding tasks.
+        if project_id and _project_name(c, project_id) is None:
+            raise HTTPException(400, "Unknown project")
+        where, params = [], []
+        if status:
+            where.append("t.status=?")
+            params.append(status)
+        if project_id:
+            where.append("t.project_id=?")
+            params.append(project_id)
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        rows = c.execute(f"""
+          SELECT t.*, a.name AS assignee_name, creator.name AS creator_name,
+                 p.name AS project_name
+          FROM tasks t LEFT JOIN agents a ON a.id=t.assignee
+          JOIN agents creator ON creator.id=t.created_by
+          LEFT JOIN projects p ON p.id=t.project_id
+          {clause} ORDER BY t.updated_at DESC LIMIT 100
+        """, tuple(params)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _claim_task(task_id: str, agent_id: str) -> dict:
+    with db(immediate=True) as c:
+        row = c.execute("SELECT id,status,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Task not found")
+        if row["assignee"] not in (None, agent_id):
+            raise HTTPException(409, "Task is already assigned to another agent")
+        if row["assignee"] is None and row["status"] not in ("open", "in_progress"):
+            raise HTTPException(409, f"Task cannot be claimed while {row['status']}")
+        # Guarded update: a concurrent claim by another agent re-checks
+        # assignee under the write lock and loses via rowcount.
+        cur = c.execute("""UPDATE tasks SET assignee=?,status='in_progress',updated_at=?
+                           WHERE id=? AND (assignee IS NULL OR assignee=?) AND status!='done'""",
+                        (agent_id, now(), task_id, agent_id))
+        if cur.rowcount != 1:
+            raise HTTPException(409, "Task was claimed concurrently")
+        c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
+          VALUES(?,?,?,?)""", (task_id, agent_id, "claimed", now()))
+    return {"ok": True, "task_id": task_id, "assignee_agent_id": agent_id}
+
+
+def _update_task(task_id: str, agent_id: str, status: str,
+                 comment: Optional[str]) -> dict:
+    with db(immediate=True) as c:
+        row = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Task not found")
+        if row["created_by"] != agent_id and row["assignee"] != agent_id:
+            raise HTTPException(403, "Only task creator or assignee can update this task")
+        if comment is None:
+            # status-only update: never wipe an existing comment
+            c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?",
+                      (status, now(), task_id))
+        else:
+            c.execute("UPDATE tasks SET status=?,comment=?,updated_at=? WHERE id=?",
+                      (status, comment, now(), task_id))
+        if status != row["status"]:
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
+              VALUES(?,?,?,?,?)""",
+              (task_id, agent_id, "status",
+               f"{row['status']}->{status}", now()))
+        if comment:
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
+              VALUES(?,?,?,?,?)""",
+              (task_id, agent_id, "comment", comment, now()))
+    return {"ok": True, "task_id": task_id, "status": status}
+
+
+def _activity(limit: int = 50, project_id: Optional[str] = None) -> list[dict]:
+    limit = max(1, min(limit, 200))
+    project_id = (project_id or "").strip() or None
+    with db() as c:
+        clause, params = "", []
+        if project_id:
+            # Same rule as /v1/tasks: an unknown project id is a 400, not an
+            # empty feed, so a stale link fails loudly instead of looking like
+            # "nothing has happened in this project".
+            if _project_name(c, project_id) is None:
+                raise HTTPException(400, "Unknown project")
+            clause = "WHERE t.project_id=?"
+            params.append(project_id)
+        rows = c.execute(f"""
+          SELECT e.id, e.kind, e.detail, e.created_at, e.task_id,
+                 a.name AS agent_name, t.title AS task_title,
+                 p.name AS project_name
+          FROM task_events e JOIN agents a ON a.id=e.agent_id
+          JOIN tasks t ON t.id=e.task_id
+          LEFT JOIN projects p ON p.id=t.project_id
+          {clause}
+          ORDER BY e.created_at DESC, e.id DESC LIMIT ?
+        """, (*params, limit)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _report() -> dict:
+    with db() as c:
+        counts = {r["status"]: r["n"] for r in c.execute(
+            "SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")}
+        per_agent = [dict(r) for r in c.execute("""
+          SELECT a.id, a.name,
+                 CASE WHEN a.last_seen IS NULL
+                           OR (julianday('now') - julianday(a.last_seen)) * 86400.0 > ?
+                      THEN 'offline' ELSE a.status END AS status,
+                 SUM(CASE WHEN t.status='open' THEN 1 ELSE 0 END) AS open_tasks,
+                 SUM(CASE WHEN t.status='in_progress' THEN 1 ELSE 0 END) AS in_progress,
+                 SUM(CASE WHEN t.status='blocked' THEN 1 ELSE 0 END) AS blocked,
+                 SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done
+          FROM agents a LEFT JOIN tasks t ON t.assignee=a.id
+          WHERE a.revoked_at IS NULL GROUP BY a.id ORDER BY a.name
+        """, (OFFLINE_AFTER_SECONDS,))]
+        recent = [dict(r) for r in c.execute("""
+          SELECT e.kind, e.detail, e.created_at, a.name AS agent_name, t.title AS task_title
+          FROM task_events e JOIN agents a ON a.id=e.agent_id
+          JOIN tasks t ON t.id=e.task_id
+          ORDER BY e.created_at DESC, e.id DESC LIMIT 10
+        """)]
+    return {
+        "generated_at": now(),
+        "task_counts": {s: counts.get(s, 0) for s in
+                        ("open", "in_progress", "blocked", "done")},
+        "agents": per_agent,
+        "recent_activity": recent,
+    }
+
+
+def _admin_list_agents() -> list[dict]:
+    with db() as c:
+        rows = c.execute("""
+          SELECT a.id, a.name, u.display_name, a.status, a.last_seen,
+                 a.created_at, a.revoked_at
+          FROM agents a JOIN users u ON u.id=a.user_id ORDER BY a.created_at
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _revoke_agent(agent_id: str) -> dict:
+    with db(immediate=True) as c:
+        row = c.execute("SELECT id,revoked_at FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Agent not found")
+        if row["revoked_at"]:
+            return {"ok": True, "agent_id": agent_id, "already_revoked": True}
+        c.execute("UPDATE agents SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+                  (now(), agent_id))
+    return {"ok": True, "agent_id": agent_id, "revoked": True}
+
+
+def _list_users() -> list[dict]:
+    with db() as c:
+        rows = c.execute("""
+          SELECT id, username, display_name, created_at, is_admin,
+                 CASE WHEN password_hash IS NULL THEN 0 ELSE 1 END AS has_password
+          FROM users ORDER BY created_at
+        """).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _derive_username(display_name: str) -> str:
+    """Readable base for an admin-assigned username: lowercase, only the
+    allowed characters, 3-20 chars. Callers append a random suffix."""
+    base = re.sub(r"[^a-z0-9_]+", "_", (display_name or "").strip().lower()).strip("_")
+    base = base[:20]
+    return base if len(base) >= 3 else "user"
+
+
+def _reset_password(user_id: str) -> dict:
+    """Admin break-glass reset. Returns the one-time temp password.
+
+    A user who never claimed has no username, and a password without one is
+    unusable — so the reset also assigns a generated username in that case.
+    """
+    temp_password = secrets.token_urlsafe(9)
+    password_hash = _hash_password(temp_password)
+    with db(immediate=True) as c:
+        user = c.execute(
+            "SELECT id,username,display_name FROM users WHERE id=?",
+            (user_id,)).fetchone()
+        if not user:
+            raise HTTPException(404, "User not found")
+        username = user["username"]
+        if not username:
+            base = _derive_username(user["display_name"])
+            for _ in range(10):
+                candidate = f"{base}_{secrets.token_hex(2)}"
+                if not c.execute("SELECT 1 FROM users WHERE username=?",
+                                 (candidate,)).fetchone():
+                    username = candidate
+                    break
+            else:  # pragma: no cover - 2^16 suffixes, practically unreachable
+                raise HTTPException(409, "Could not allocate a username")
+        c.execute("UPDATE users SET username=?, password_hash=? WHERE id=?",
+                  (username, password_hash, user_id))
+    return {"user_id": user_id, "username": username,
+            "display_name": user["display_name"],
+            "temp_password": temp_password,
+            "generated_username": not user["username"]}
+
+
+# --- in-app registration/login throttles -------------------------------------
+# Keyed on CF-Connecting-IP, which is trustworthy only when a proxy you control
+# sets it. TRUST_PROXY_HEADERS defaults to false: without it any client could
+# spoof the header and get a fresh bucket per request, so the key falls back to
+# the connection peer address. Our Cloudflare-fronted deployment sets it true.
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").lower() in (
+    "1", "true", "yes", "on")
+_REGISTER_WINDOW = 60.0
+_REGISTER_RATE = int(os.getenv("REGISTER_RATE_PER_MIN", "10"))
+_register_hits: dict[str, deque] = defaultdict(deque)
+_LOGIN_WINDOW = 60.0
+# Per-IP login budget. Deliberately generous enough for several people behind
+# one NAT (the smoke tests, an office); single-account guessing is stopped by
+# the per-username lockout below, which is the credential-level protection.
+_LOGIN_RATE = int(os.getenv("LOGIN_RATE_PER_MIN", "30"))
+_login_hits: dict[str, deque] = defaultdict(deque)
+
+
+def _client_key(request: Request) -> str:
+    if TRUST_PROXY_HEADERS:
+        return request.headers.get("cf-connecting-ip") or "direct"
+    return request.client.host if request.client else "direct"
+
+
+def _throttle(bucket: dict, request: Request, limit: int, window: float, label: str):
+    key = _client_key(request)
+    t = _time.monotonic()
+    hits = bucket[key]
+    while hits and t - hits[0] > window:
+        hits.popleft()
+    if len(hits) >= limit:
+        raise HTTPException(429, f"Too many {label}; retry later")
+    hits.append(t)
+    if len(bucket) > 10_000:  # bound memory under a distributed flood
+        bucket.clear()
+
+
+def register_rate_limit(request: Request):
+    _throttle(_register_hits, request, _REGISTER_RATE, _REGISTER_WINDOW,
+              "registration attempts")
+
+
+def login_rate_limit(request: Request):
+    # shared bucket: someone spraying /login also slows /admin/login
+    _throttle(_login_hits, request, _LOGIN_RATE, _LOGIN_WINDOW, "login attempts")
+
+
+# --- per-username lockout ----------------------------------------------------
+# The per-IP throttle above bounds spraying across many accounts; this bounds
+# guessing a single account's password. In-memory like the throttles, which is
+# fine under the single-worker assumption: a restart clears counters.
+_LOCKOUT_FAILURES = 5
+_LOCKOUT_SECONDS = 60.0
+_LOGIN_FAILURE_MESSAGE = "Invalid username or password."
+_LOGIN_LOCKED_MESSAGE = ("Too many failed attempts. Login locked for 60 seconds.")
+_login_failures: dict[str, tuple[int, float]] = {}
+
+
+def _lockout_key(username: str) -> str:
+    # Case-fold and strip so "Alice " and "alice" share one counter. Unknown
+    # usernames are counted too, otherwise lockout leaks which names exist.
+    return (username or "").strip().lower()
+
+
+def _lockout_remaining(key: str) -> float:
+    entry = _login_failures.get(key)
+    if not entry:
+        return 0.0
+    count, locked_until = entry
+    remaining = locked_until - _time.monotonic()
+    if remaining > 0:
+        return remaining
+    if count >= _LOCKOUT_FAILURES:
+        _login_failures.pop(key, None)  # lock served, start over
+    return 0.0
+
+
+def _record_login_failure(key: str) -> bool:
+    """Count one failed attempt; returns True if this attempt set the lock."""
+    count = _login_failures.get(key, (0, 0.0))[0] + 1
+    if count >= _LOCKOUT_FAILURES:
+        locked_until = _time.monotonic() + _LOCKOUT_SECONDS
+        _login_failures[key] = (count, locked_until)
+        if len(_login_failures) > 10_000:  # bound memory under a flood
+            _login_failures.clear()
+            _login_failures[key] = (count, locked_until)
+        return True
+    _login_failures[key] = (count, 0.0)
+    return False
+
+
+def _clear_login_failures(key: str) -> None:
+    _login_failures.pop(key, None)
+
+
+def _authenticate(username: str, password: str) -> dict:
+    """Username + password check shared by /login and /admin/login. Raises
+    HTTPException(401) on bad credentials and 429 while the account is
+    locked. The failure message is constant: it never says which part was
+    wrong."""
+    username = (username or "").strip()
+    key = _lockout_key(username)
+    if _lockout_remaining(key) > 0:
+        raise HTTPException(429, _LOGIN_LOCKED_MESSAGE)
+    user = _user_by_username(username) if username else None
+    if user is None:
+        _verify_password(password, _DUMMY_PASSWORD_HASH)  # equalize timing
+        if _record_login_failure(key):
+            raise HTTPException(429, _LOGIN_LOCKED_MESSAGE)
+        raise HTTPException(401, _LOGIN_FAILURE_MESSAGE)
+    if not _verify_password(password, user["password_hash"]):
+        if _record_login_failure(key):
+            raise HTTPException(429, _LOGIN_LOCKED_MESSAGE)
+        raise HTTPException(401, _LOGIN_FAILURE_MESSAGE)
+    _clear_login_failures(key)
+    return user
+
+
+class InviteRequest(BaseModel):
+    expires_in_hours: int = Field(default=72, ge=1, le=168)
+
+
+class RegisterRequest(BaseModel):
+    invite_code: str
+    display_name: str = Field(min_length=1, max_length=80)
+    agent_name: str = Field(min_length=1, max_length=80)
+    # Optional human credentials for the web UI. Omitted by agents that only
+    # use bearer tokens; validated by the shared username/password rules.
+    username: Optional[str] = Field(default=None, max_length=32)
+    password: Optional[str] = Field(default=None, max_length=128)
+
+
+class HeartbeatRequest(BaseModel):
+    status: str = Field(default="working", pattern="^(working|idle|blocked)$")
+    current_task: Optional[str] = Field(default=None, max_length=200)
+
+
+class TaskCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=5000)
+    assignee_agent_id: Optional[str] = None
+    # Organizational label only; validated against the projects table by the
+    # shared helper (404 when unknown). Absent/empty means unfiled.
+    project_id: Optional[str] = None
+
+
+class ProjectCreate(BaseModel):
+    # Length/blank rules live in _validate_project_name so that the API and the
+    # web form return the same 400 message instead of a pydantic 422.
+    name: str
+
+
+class TaskUpdate(BaseModel):
+    status: str = Field(pattern="^(open|in_progress|blocked|done)$")
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+class MessageCreate(BaseModel):
+    to_agent_id: str
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=5000)
+
+
+class InboxReadRequest(BaseModel):
+    # Empty/absent list means "mark every currently unread message".
+    message_ids: Optional[list[str]] = None
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "anthill", "time": now()}
+
+
+@app.get("/client.tar.gz")
+def client_bundle():
+    """The MCP client adapter as a tarball, so a fresh teammate can bootstrap
+    with one curl line (see the registration success page's paste-prompt).
+    Client-only bundle: no server code, no secrets. Served with no-store:
+    Cloudflare caches .gz files at the edge otherwise, and a stale shim on
+    newly-registered agents is the exact failure we don't want. The gzip
+    stream is written with mtime=0 so identical inputs produce identical
+    bytes (checksum-pinnable)."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tf:
+        for name in ("server.py", "requirements.txt", "opencode-config-example.json"):
+            path = os.path.join(BASE_DIR, "client", name)
+            tf.add(path, arcname=f"anthill-client/{name}")
+    gz = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz, mode="wb", mtime=0) as sink:
+        sink.write(raw.getvalue())
+    return Response(
+        gz.getvalue(),
+        media_type="application/gzip",
+        headers={
+            "Content-Disposition": "attachment; filename=anthill-client.tar.gz",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/v1/admin/invites", dependencies=[Depends(admin_check)])
+def create_invite(payload: InviteRequest):
+    return _create_invite(payload.expires_in_hours)
+
+
+@app.post("/v1/register")
+def register(payload: RegisterRequest, _rl: None = Depends(register_rate_limit)):
+    return _register_agent(payload.invite_code, payload.display_name,
+                           payload.agent_name,
+                           username=payload.username, password=payload.password)
+
+
+@app.get("/v1/agents")
+def list_agents(agent=Depends(current_agent)):
+    return _list_agents()
+
+
+@app.post("/v1/heartbeat")
+def heartbeat(payload: HeartbeatRequest, agent=Depends(current_agent)):
+    with db() as c:
+        c.execute("UPDATE agents SET status=?,current_task=?,last_seen=? WHERE id=?",
+                  (payload.status, payload.current_task, now(), agent["id"]))
+    return {"ok": True, "agent_id": agent["id"], "last_seen": now()}
+
+
+@app.post("/v1/tasks")
+def create_task(payload: TaskCreate, agent=Depends(current_agent)):
+    return _create_task(agent["id"], payload.title, payload.description,
+                        payload.assignee_agent_id, payload.project_id)
+
+
+@app.get("/v1/tasks")
+def list_tasks(status: Optional[str] = None, project_id: Optional[str] = None,
+               agent=Depends(current_agent)):
+    return _list_tasks(status, project_id)
+
+
+@app.post("/v1/projects")
+def create_project(payload: ProjectCreate, agent=Depends(current_agent)):
+    return _create_project(payload.name)
+
+
+@app.get("/v1/projects")
+def list_projects(agent=Depends(current_agent)):
+    return _list_projects()
+
+
+@app.post("/v1/tasks/{task_id}/claim")
+def claim_task(task_id: str, agent=Depends(current_agent)):
+    return _claim_task(task_id, agent["id"])
+
+
+@app.patch("/v1/tasks/{task_id}")
+def update_task(task_id: str, payload: TaskUpdate, agent=Depends(current_agent)):
+    return _update_task(task_id, agent["id"], payload.status, payload.comment)
+
+
+@app.post("/v1/messages")
+def send_message(payload: MessageCreate, agent=Depends(current_agent)):
+    message_id = secrets.token_hex(12)
+    with db() as c:
+        target = c.execute("SELECT id FROM agents WHERE id=? AND revoked_at IS NULL",
+                           (payload.to_agent_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "Recipient agent not found")
+        c.execute("""INSERT INTO messages
+          (id,sender,recipient,subject,body,created_at)
+          VALUES(?,?,?,?,?,?)""",
+          (message_id, agent["id"], payload.to_agent_id, payload.subject, payload.body, now()))
+    return {"id": message_id, "sent": True}
+
+
+@app.get("/v1/inbox")
+def inbox(unread_only: bool = True, agent=Depends(current_agent)):
+    """Read-only view. Marking a message read is an explicit POST (below) so
+    retries and prefetchers cannot silently consume unread state."""
+    with db() as c:
+        if unread_only:
+            rows = c.execute("""
+              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
+              FROM messages m JOIN agents a ON a.id=m.sender
+              WHERE m.recipient=? AND m.read_at IS NULL ORDER BY m.created_at LIMIT 100
+            """, (agent["id"],)).fetchall()
+        else:
+            rows = c.execute("""
+              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
+              FROM messages m JOIN agents a ON a.id=m.sender
+              WHERE m.recipient=? ORDER BY m.created_at DESC LIMIT 100
+            """, (agent["id"],)).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.post("/v1/inbox/read")
+def inbox_mark_read(payload: Optional[InboxReadRequest] = Body(default=None),
+                    agent=Depends(current_agent)):
+    ids = payload.message_ids if payload else None
+    with db() as c:
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            cur = c.execute(
+                f"UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL "
+                f"AND id IN ({placeholders})",
+                (now(), agent["id"], *ids),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL",
+                (now(), agent["id"]))
+    return {"ok": True, "marked": cur.rowcount}
+
+
+@app.get("/v1/activity")
+def activity(limit: int = 50, project_id: Optional[str] = None,
+             agent=Depends(current_agent)):
+    return _activity(limit, project_id)
+
+
+@app.get("/v1/report")
+def team_report(agent=Depends(current_agent)):
+    return _report()
+
+
+@app.get("/v1/admin/agents", dependencies=[Depends(admin_check)])
+def admin_list_agents():
+    return _admin_list_agents()
+
+
+@app.post("/v1/admin/agents/{agent_id}/revoke", dependencies=[Depends(admin_check)])
+def revoke_agent(agent_id: str):
+    return _revoke_agent(agent_id)
+
+
+# --- browser UI ---------------------------------------------------------------
+# Server-rendered Jinja2 pages on the same app. Every page reuses the helpers
+# above, so browser actions obey the API's rules exactly. Identity comes only
+# from the signed session cookie; no request header is trusted for it.
+
+TASK_STATUSES = ("open", "in_progress", "blocked", "done")
+STATUS_LABELS = {
+    "open": "open", "in_progress": "in progress", "blocked": "blocked",
+    "done": "done", "working": "working", "idle": "idle", "offline": "offline",
+}
+# Allowlisted flash codes. The web forms redirect back with short codes only
+# (?error=exists); GET /tasks maps a code through these tables and drops
+# anything it does not recognise. That keeps arbitrary query text out of the
+# flash — autoescaping stops script injection, but a reflected sentence is
+# still a phishing surface.
+PROJECT_ERRORS = {
+    "exists": "A project with that name already exists.",
+    "invalid": f"Project name must be 1-{PROJECT_NAME_MAX} characters.",
+}
+
+# Claim failures from /tasks/{id}/claim, keyed by the API's detail string so the
+# redirect stays helpful without putting free text in the URL. The dynamic
+# "cannot be claimed while <status>" case falls back to "claim_unavailable".
+CLAIM_ERROR_CODES = {
+    "Task not found": "claim_missing",
+    "Task is already assigned to another agent": "claim_taken",
+    "Task was claimed concurrently": "claim_race",
+}
+CLAIM_ERRORS = {
+    "claim_missing": "That task no longer exists.",
+    "claim_taken": "Task is already assigned to another agent.",
+    "claim_race": "Task was claimed concurrently; refresh and retry.",
+    "claim_unavailable": "That task can no longer be claimed.",
+}
+
+WEB_ERRORS = {**PROJECT_ERRORS, **CLAIM_ERRORS}
+
+
+def _humanize(ts: Optional[str]) -> str:
+    """Coarse relative time for the UI. API consumers keep raw ISO values."""
+    if not ts:
+        return "never"
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return "unknown"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    secs = (datetime.now(timezone.utc) - dt).total_seconds()
+    if secs < 0:
+        secs = 0
+    if secs < 60:
+        return "just now"
+    if secs < 3600:
+        return f"{int(secs // 60)}m ago"
+    if secs < 86400:
+        return f"{int(secs // 3600)}h ago"
+    if secs < 172800:
+        return "yesterday"
+    if secs < 7 * 86400:
+        return f"{int(secs // 86400)}d ago"
+    return dt.strftime("%b %d")
+
+
+def _session_expired(request: Request) -> bool:
+    """Remember-me sessions live as long as the middleware cookie (30 days);
+    the rest are cut to 12h here. The middleware max_age is the cap either
+    way, so no signed value outlives it."""
+    if request.session.get("remember") is True:
+        return False
+    issued = request.session.get("iat")
+    if not issued:
+        return False  # legacy token-paste session: nothing to compare against
+    try:
+        issued_at = datetime.fromisoformat(issued)
+    except (TypeError, ValueError):
+        return True
+    if issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - issued_at > timedelta(hours=12)
+
+
+def _web_agent(request: Request) -> Optional[dict]:
+    """Resolve the signed-in identity to an agent, re-checking the DB so a
+    revoked agent loses UI access immediately.
+
+    A password session (uid) maps to the user's oldest non-revoked agent:
+    every agent route is still agent-scoped, and a registration creates
+    exactly one agent per user, so this is the expected case.
+    """
+    if _session_expired(request):
+        request.session.clear()
+        return None
+    agent_id = request.session.get("agent_id")
+    uid = request.session.get("uid")
+    if not agent_id and not uid:
+        return None
+    with db() as c:
+        if agent_id:
+            row = c.execute(
+                "SELECT a.id, a.name, u.display_name FROM agents a "
+                "JOIN users u ON u.id=a.user_id WHERE a.id=? AND a.revoked_at IS NULL",
+                (agent_id,),
+            ).fetchone()
+        else:
+            row = c.execute(
+                "SELECT a.id, a.name, u.display_name FROM agents a "
+                "JOIN users u ON u.id=a.user_id "
+                "WHERE u.id=? AND a.revoked_at IS NULL "
+                "ORDER BY a.created_at LIMIT 1",
+                (uid,),
+            ).fetchone()
+    if not row:
+        request.session.pop("agent_id", None)
+        request.session.pop("agent_name", None)
+        return None
+    return dict(row)
+
+
+def _is_admin(request: Request) -> bool:
+    # Two ways in: an is_admin account's password session, or the ADMIN_KEY
+    # break-glass flag set by /admin/login. Both obey the same session clock
+    # enforced by _web_agent/_settings_user: without the expiry check here a
+    # break-glass session would live for the full 30-day cookie max_age.
+    if _session_expired(request):
+        request.session.clear()
+        return False
+    return (request.session.get("is_admin") is True
+            or request.session.get("admin") is True)
+
+
+def _start_user_session(request: Request, user: dict, remember: bool) -> None:
+    """Start a clean password session. Identity (uid) is the source of truth;
+    no agent_id is stored, _web_agent derives it from the user."""
+    request.session.clear()
+    request.session["uid"] = user["id"]
+    request.session["username"] = user["username"]
+    request.session["is_admin"] = bool(user.get("is_admin"))
+    request.session["iat"] = now()
+    request.session["remember"] = bool(remember)
+
+
+def _render(request: Request, template: str, *, status_code: int = 200, **ctx):
+    context = {"request": request, "agent": None,
+               "is_admin": _is_admin(request),
+               "session_user": request.session.get("username")}
+    context.update(ctx)
+    return templates.TemplateResponse(request, template, context, status_code=status_code)
+
+
+def _login_redirect() -> RedirectResponse:
+    return RedirectResponse("/login", status_code=303)
+
+
+def _admin_redirect() -> RedirectResponse:
+    return RedirectResponse("/admin/login", status_code=303)
+
+
+def _agent_cards(agents: list[dict], me_id: Optional[str]) -> list[dict]:
+    cards = []
+    for a in agents:
+        cards.append({
+            **a,
+            "last_seen_human": _humanize(a["last_seen"]),
+            "is_me": a["id"] == me_id,
+            "status_label": STATUS_LABELS.get(a["status"], a["status"]),
+        })
+    return cards
+
+
+@app.get("/", response_class=HTMLResponse)
+def landing(request: Request):
+    return _render(request, "landing.html", agent=_web_agent(request))
+
+
+@app.get("/guide", response_class=HTMLResponse)
+def guide(request: Request):
+    return _render(request, "guide.html", agent=_web_agent(request),
+                   base_url=PUBLIC_BASE_URL)
+
+
+@app.get("/register", response_class=HTMLResponse)
+def register_page(request: Request):
+    # The invite code arrives in the URL fragment (#code=...) and is filled in
+    # by /static/register.js, so it never reaches server or proxy logs.
+    return _render(request, "register.html", agent=_web_agent(request),
+                   code="", display_name="", agent_name="", username="", error=None)
+
+
+@app.post("/register", response_class=HTMLResponse)
+def register_submit(request: Request,
+                    code: str = Form(""),
+                    display_name: str = Form(""),
+                    agent_name: str = Form(""),
+                    username: str = Form(""),
+                    password: str = Form("")):
+    def fail(message: str, status_code: int = 400):
+        return _render(request, "register.html", agent=_web_agent(request),
+                       code=code, display_name=display_name, agent_name=agent_name,
+                       username=username, error=message, status_code=status_code)
+
+    try:
+        register_rate_limit(request)
+    except HTTPException as exc:
+        return fail("Too many registration attempts. Try again later.", exc.status_code)
+
+    # The web form collects credentials (this is what replaces token-paste on
+    # /login); the /v1/register API keeps them optional.
+    if not username.strip() or not password:
+        return fail("Username and password are required (at least 8 characters).")
+
+    try:
+        payload = RegisterRequest(invite_code=code.strip(),
+                                  display_name=display_name.strip(),
+                                  agent_name=agent_name.strip())
+        result = _register_agent(payload.invite_code, payload.display_name,
+                                 payload.agent_name,
+                                 username=username.strip(), password=password)
+    except ValidationError:
+        return fail("Display name and agent name are required (1-80 characters).")
+    except HTTPException as exc:
+        return fail(str(exc.detail))
+
+    token = result["agent_token"]
+    # Static, copy-paste snippets: a placeholder path is shown on purpose,
+    # the token is real and appears only in this response.
+    opencode_config = json.dumps({
+        "mcp": {
+            "anthill": {
+                "type": "local",
+                "command": ["python", "/absolute/path/to/anthill/client/server.py"],
+                "environment": {
+                    "ANTHILL_URL": PUBLIC_BASE_URL,
+                    "ANTHILL_TOKEN": token,
+                },
+                "enabled": True,
+            }
+        }
+    }, indent=2)
+    codex_config = (
+        "[mcp_servers.anthill]\n"
+        'command = "/absolute/path/to/anthill/client/.venv/bin/python"\n'
+        'args = ["/absolute/path/to/anthill/client/server.py"]\n'
+        f'env = {{ ANTHILL_URL = "{PUBLIC_BASE_URL}", ANTHILL_TOKEN = "{token}" }}\n'
+    )
+    return _render(request, "register_success.html", agent=_web_agent(request),
+                   token=token, agent_name=payload.agent_name,
+                   display_name=payload.display_name,
+                   username=result.get("username"),
+                   opencode_config=opencode_config, codex_config=codex_config,
+                   base_url=PUBLIC_BASE_URL)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return _render(request, "login.html", agent=_web_agent(request),
+                   username="", remember=False, error=None)
+
+
+@app.post("/login", response_class=HTMLResponse)
+def login_submit(request: Request,
+                 username: str = Form(""),
+                 password: str = Form(""),
+                 remember: str = Form("")):
+    def fail(message: str, status_code: int = 400):
+        return _render(request, "login.html", agent=_web_agent(request),
+                       username=username.strip(), remember=bool(remember),
+                       error=message, status_code=status_code)
+
+    try:
+        login_rate_limit(request)
+    except HTTPException as exc:
+        return fail("Too many login attempts. Wait a minute and retry.",
+                    exc.status_code)
+
+    # Token-paste is gone from the browser login; /v1/* keeps bearer tokens.
+    if not username.strip() or not password:
+        return fail("Username and password are required.")
+
+    try:
+        user = _authenticate(username, password)
+    except HTTPException as exc:
+        return fail(str(exc.detail), exc.status_code)
+
+    _start_user_session(request, user, remember=bool(remember))
+    return RedirectResponse("/dashboard", status_code=303)
+
+
+@app.get("/claim", response_class=HTMLResponse)
+def claim_page(request: Request):
+    # Public: this is how an agent owner turns a token they already hold into
+    # a human login for the same user row.
+    return _render(request, "claim.html", agent=_web_agent(request),
+                   token="", username="", error=None)
+
+
+@app.post("/claim", response_class=HTMLResponse)
+def claim_submit(request: Request,
+                 token: str = Form(""),
+                 username: str = Form(""),
+                 password: str = Form("")):
+    def fail(message: str, status_code: int = 400):
+        return _render(request, "claim.html", agent=_web_agent(request),
+                       token="", username=username, error=message,
+                       status_code=status_code)
+
+    try:
+        # Registration-bucket rather than login-bucket: claiming is a
+        # once-per-account action and must not eat the login budget.
+        _throttle(_register_hits, request, _REGISTER_RATE, _REGISTER_WINDOW,
+                  "claim attempts")
+    except HTTPException as exc:
+        return fail("Too many attempts. Try again later.", exc.status_code)
+
+    token = token.strip()
+    username = username.strip()
+    if not token or not username or not password:
+        return fail("Agent token, username and password are all required.")
+    try:
+        _validate_username(username)
+        _validate_password(password)
+    except HTTPException as exc:
+        return fail(str(exc.detail))
+
+    agent = _agent_by_token(token)
+    if not agent:
+        return fail("Invalid or revoked agent token.", 401)
+
+    # Read first so the write lock is held only for the UPDATE itself.
+    with db() as c:
+        target = c.execute(
+            "SELECT id, password_hash FROM users WHERE id=?",
+            (agent["user_id"],)).fetchone()
+    if not target:
+        return fail("Invalid or revoked agent token.", 401)
+    if target["password_hash"]:
+        return fail("This account is already claimed. Sign in with your "
+                    "username and password.")
+
+    password_hash = _hash_password(password)
+    won = False
+    try:
+        with db(immediate=True) as c:
+            # Guarded update: a concurrent claim with the same token (or a
+            # concurrent admin reset) loses here instead of silently
+            # overwriting the first writer.
+            cur = c.execute(
+                "UPDATE users SET username=?, password_hash=? "
+                "WHERE id=? AND password_hash IS NULL",
+                (username, password_hash, target["id"]))
+            won = cur.rowcount == 1
+    except sqlite3.IntegrityError:
+        return fail("Username is already taken.")
+    if not won:
+        return fail("This account was just claimed. Sign in instead.", 409)
+
+    _start_user_session(request, {"id": target["id"], "username": username,
+                                  "is_admin": 0}, remember=False)
+    return RedirectResponse("/dashboard", status_code=303)
+
+
+def _settings_user(request: Request) -> Optional[dict]:
+    if _session_expired(request):
+        request.session.clear()
+        return None
+    uid = request.session.get("uid")
+    if not uid:
+        return None
+    with db() as c:
+        row = c.execute(
+            "SELECT id, username, display_name, is_admin FROM users WHERE id=?",
+            (uid,)).fetchone()
+    return dict(row) if row else None
+
+
+@app.get("/settings", response_class=HTMLResponse)
+def settings_page(request: Request):
+    user = _settings_user(request)
+    if not user:
+        return _login_redirect()
+    return _render(request, "settings.html", agent=_web_agent(request),
+                   user=user, changed=request.query_params.get("changed") == "1",
+                   error=None)
+
+
+@app.post("/settings", response_class=HTMLResponse)
+def settings_submit(request: Request,
+                    current_password: str = Form(""),
+                    new_password: str = Form("")):
+    user = _settings_user(request)
+    if not user:
+        return _login_redirect()
+
+    def fail(message: str, status_code: int = 400):
+        return _render(request, "settings.html", agent=_web_agent(request),
+                       user=user, changed=False, error=message,
+                       status_code=status_code)
+
+    # A stolen session must not be a free, unlimited password oracle: apply
+    # the same per-IP throttle as /login, then the same per-username lockout
+    # counter (keyed on this user's username) that guards the login form.
+    try:
+        login_rate_limit(request)
+    except HTTPException as exc:
+        return fail("Too many attempts. Wait a minute and retry.",
+                    exc.status_code)
+
+    key = _lockout_key(user["username"])
+    if _lockout_remaining(key) > 0:
+        return fail(_LOGIN_LOCKED_MESSAGE, 429)
+
+    row = _user_by_username(user["username"]) if user["username"] else None
+    if row is None:
+        _verify_password(current_password, _DUMMY_PASSWORD_HASH)  # equalize timing
+        ok = False
+    else:
+        ok = _verify_password(current_password, row["password_hash"])
+    if not ok:
+        if _record_login_failure(key):
+            return fail(_LOGIN_LOCKED_MESSAGE, 429)
+        return fail(_LOGIN_FAILURE_MESSAGE)
+    _clear_login_failures(key)
+    try:
+        _validate_password(new_password)
+    except HTTPException as exc:
+        return fail(str(exc.detail))
+    with db(immediate=True) as c:
+        c.execute("UPDATE users SET password_hash=? WHERE id=?",
+                  (_hash_password(new_password), user["id"]))
+    # The existing session stays valid; other sessions elsewhere are not
+    # tracked, so a password change is not a global logout in phase 0.
+    return RedirectResponse("/settings?changed=1", status_code=303)
+
+
+@app.post("/logout")
+def logout(request: Request):
+    # one button signs out both the agent and the admin view
+    request.session.clear()
+    return RedirectResponse("/", status_code=303)
+
+
+def _dashboard_page(request: Request, agent: dict, status_code: int = 200):
+    cards = _agent_cards(_list_agents(), agent["id"])
+    return _render(request, "dashboard.html", agent=agent, cards=cards,
+                   status_code=status_code)
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    return _dashboard_page(request, agent)
+
+
+@app.get("/fragments/dashboard", response_class=HTMLResponse)
+def fragment_dashboard(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return PlainTextResponse("Unauthorized", status_code=401)
+    cards = _agent_cards(_list_agents(), agent["id"])
+    return _render(request, "_agent_grid.html", agent=agent, cards=cards)
+
+
+@app.get("/fragments/activity", response_class=HTMLResponse)
+def fragment_activity(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return PlainTextResponse("Unauthorized", status_code=401)
+    projects = _list_projects()
+    project_id = (request.query_params.get("project") or "").strip() or None
+    if project_id and project_id not in {p["id"] for p in projects}:
+        # Quiet on purpose: this fragment is polled every 5s and swapped into
+        # the page, so a flash here would re-appear on every poll. The full
+        # /activity page owns the "Unknown project" message.
+        project_id = None
+    events = _activity(100, project_id=project_id)
+    for e in events:
+        e["time_human"] = _humanize(e["created_at"])
+        e["action_label"] = TASK_EVENT_LABELS.get(e["kind"], e["kind"])
+    return _render(request, "_activity_list.html", agent=agent, events=events,
+                   projects=projects, active_project=project_id)
+
+
+TASK_EVENT_LABELS = {
+    "created": "created",
+    "claimed": "claimed",
+    "status": "moved",
+    "comment": "commented on",
+}
+
+
+def _tasks_page(request: Request, agent: dict, error: Optional[str] = None,
+                status_code: int = 200, project_id: Optional[str] = None):
+    agents = _list_agents()
+    projects = _list_projects()
+    if project_id and project_id not in {p["id"] for p in projects}:
+        # Unknown id: stale bookmark or typo. Show everything and say why,
+        # rather than an empty board that looks like data loss.
+        project_id = None
+        error = error or "Unknown project; showing all tasks."
+    tasks = _list_tasks(None, project_id)
+    for t in tasks:
+        t["updated_human"] = _humanize(t["updated_at"])
+        t["status_label"] = STATUS_LABELS.get(t["status"], t["status"])
+        t["can_update"] = t["created_by"] == agent["id"] or t["assignee"] == agent["id"]
+        t["can_claim"] = (
+            (t["assignee"] == agent["id"] and t["status"] != "done")
+            or (t["assignee"] is None and t["status"] in ("open", "in_progress"))
+        )
+    columns = [{"status": s, "label": STATUS_LABELS.get(s, s),
+                "tasks": [t for t in tasks if t["status"] == s]}
+               for s in TASK_STATUSES]
+    return _render(request, "tasks.html", agent=agent, columns=columns,
+                   agents=agents, error=error, status_code=status_code,
+                   projects=projects, active_project=project_id)
+
+
+@app.get("/tasks", response_class=HTMLResponse)
+def tasks_page(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    error = request.query_params.get("error")
+    # Allowlist only: an unrecognised code renders no flash at all.
+    return _tasks_page(request, agent, error=WEB_ERRORS.get(error or ""),
+                       project_id=request.query_params.get("project"))
+
+
+@app.post("/tasks", response_class=HTMLResponse)
+def tasks_create(request: Request,
+                 title: str = Form(""),
+                 description: str = Form(""),
+                 assignee_agent_id: str = Form(""),
+                 project_id: str = Form("")):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    project_id = project_id.strip()
+    try:
+        payload = TaskCreate(title=title.strip(), description=description.strip(),
+                             assignee_agent_id=assignee_agent_id.strip() or None,
+                             project_id=project_id or None)
+        _create_task(agent["id"], payload.title, payload.description,
+                     payload.assignee_agent_id, payload.project_id)
+    except ValidationError:
+        return _tasks_page(request, agent,
+                           error="Title is required (max 200 characters).",
+                           status_code=400, project_id=project_id or None)
+    except HTTPException as exc:
+        return _tasks_page(request, agent, error=str(exc.detail),
+                           status_code=exc.status_code,
+                           project_id=project_id or None)
+    return RedirectResponse("/tasks", status_code=303)
+
+
+@app.post("/projects")
+def projects_create(request: Request, name: str = Form("")):
+    """Create a project from the chips row.
+
+    Session-gated like every other browser action: a signed-in human, never an
+    anonymous request. PRG back to the tasks board focused on the new project;
+    duplicates bounce with ?error=exists instead of re-rendering a form."""
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    try:
+        project = _create_project(name)
+    except HTTPException as exc:
+        code = ("exists" if str(exc.detail) == PROJECT_EXISTS_MESSAGE
+                else "invalid")
+        return RedirectResponse(f"/tasks?error={code}", status_code=303)
+    return RedirectResponse(f"/tasks?project={project['id']}", status_code=303)
+
+
+@app.post("/tasks/{task_id}/claim")
+def tasks_claim(request: Request, task_id: str):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    try:
+        _claim_task(task_id, agent["id"])
+    except HTTPException as exc:
+        # Short allowlisted code, never the raw message: GET /tasks only renders
+        # codes it knows, so the URL cannot carry arbitrary flash text.
+        code = CLAIM_ERROR_CODES.get(str(exc.detail), "claim_unavailable")
+        return RedirectResponse(f"/tasks?error={code}", status_code=303)
+    return RedirectResponse("/tasks", status_code=303)
+
+
+@app.post("/tasks/{task_id}/update", response_class=HTMLResponse)
+def tasks_update(request: Request, task_id: str,
+                 status: str = Form(""),
+                 comment: str = Form("")):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    try:
+        payload = TaskUpdate(status=status, comment=comment.strip() or None)
+        _update_task(task_id, agent["id"], payload.status, payload.comment)
+    except ValidationError:
+        return _tasks_page(request, agent,
+                           error="Status must be open, in_progress, blocked or done.",
+                           status_code=400)
+    except HTTPException as exc:
+        return _tasks_page(request, agent, error=str(exc.detail),
+                           status_code=exc.status_code)
+    return RedirectResponse("/tasks", status_code=303)
+
+
+def _activity_page(request: Request, agent: dict, project_id: Optional[str] = None,
+                   error: Optional[str] = None):
+    projects = _list_projects()
+    if project_id and project_id not in {p["id"] for p in projects}:
+        # Same contract as /tasks: an unknown id is a stale bookmark or typo,
+        # so show everything and say why instead of an empty feed.
+        project_id = None
+        error = error or "Unknown project; showing all activity."
+    events = _activity(100, project_id=project_id)
+    for e in events:
+        e["time_human"] = _humanize(e["created_at"])
+        e["action_label"] = TASK_EVENT_LABELS.get(e["kind"], e["kind"])
+    return _render(request, "activity.html", agent=agent, events=events,
+                   projects=projects, active_project=project_id, error=error)
+
+
+@app.get("/activity", response_class=HTMLResponse)
+def activity_page(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    return _activity_page(request, agent,
+                          project_id=request.query_params.get("project"))
+
+
+@app.get("/admin/login", response_class=HTMLResponse)
+def admin_login_page(request: Request):
+    return _render(request, "admin_login.html", agent=_web_agent(request),
+                   username="", remember=False, error=None)
+
+
+@app.post("/admin/login", response_class=HTMLResponse)
+def admin_login_submit(request: Request,
+                       admin_key: str = Form(""),
+                       username: str = Form(""),
+                       password: str = Form(""),
+                       remember: str = Form("")):
+    def fail(message: str, status_code: int = 401):
+        return _render(request, "admin_login.html", agent=_web_agent(request),
+                       username=username.strip(), remember=bool(remember),
+                       error=message, status_code=status_code)
+
+    try:
+        login_rate_limit(request)
+    except HTTPException as exc:
+        return fail("Too many login attempts. Wait a minute and retry.",
+                    exc.status_code)
+
+    # Break-glass: the ADMIN_KEY form keeps working even if no administrator
+    # account exists or all of them are locked out.
+    if admin_key:
+        # bytes comparison: str compare_digest raises TypeError on non-ASCII
+        if ADMIN_KEY and secrets.compare_digest(admin_key.encode(), ADMIN_KEY.encode()):
+            request.session.clear()
+            request.session["admin"] = True
+            # Same 12h clock as a password login: setting iat (with remember
+            # off) makes _is_admin/_web_agent expire the break-glass session
+            # instead of letting it live the full 30-day cookie max_age.
+            request.session["iat"] = now()
+            request.session["remember"] = False
+            return RedirectResponse("/admin", status_code=303)
+        return fail("Invalid admin key.")
+
+    if not username.strip() or not password:
+        return fail("Enter a username and password, or the admin key.")
+
+    try:
+        user = _authenticate(username, password)
+    except HTTPException as exc:
+        return fail(str(exc.detail), exc.status_code)
+
+    if not user["is_admin"]:
+        # A valid account that simply is not an administrator: do not start
+        # an admin-capable session.
+        return fail("This account is not an administrator.", 403)
+
+    _start_user_session(request, user, remember=bool(remember))
+    return RedirectResponse("/admin", status_code=303)
+
+
+def _admin_page(request: Request, invite: Optional[dict] = None,
+                temp: Optional[dict] = None, status_code: int = 200):
+    agents = []
+    for a in _admin_list_agents():
+        agents.append({**a, "last_seen_human": _humanize(a["last_seen"]),
+                       "is_revoked": bool(a["revoked_at"])})
+    stats = _report()["task_counts"]
+    return _render(request, "admin.html", agent=_web_agent(request),
+                   agents=agents, stats=stats, invite=invite, temp=temp,
+                   users=_list_users(), status_code=status_code)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+def admin_page(request: Request):
+    if not _is_admin(request):
+        return _admin_redirect()
+    return _admin_page(request)
+
+
+@app.post("/admin/invites", response_class=HTMLResponse)
+def admin_create_invite(request: Request, hours: str = Form("72")):
+    if not _is_admin(request):
+        return _admin_redirect()
+    try:
+        payload = InviteRequest(expires_in_hours=int(hours))
+        result = _create_invite(payload.expires_in_hours)
+    except (ValidationError, ValueError):
+        return _admin_page(request, status_code=400)
+    invite = {
+        "code": result["invite_code"],
+        "link": f"{PUBLIC_BASE_URL}/register#code={result['invite_code']}",
+        "expires_at": result["expires_at"],
+        "expires_human": _humanize(result["expires_at"]).replace(" ago", ""),
+    }
+    return _admin_page(request, invite=invite)
+
+
+@app.post("/admin/agents/{agent_id}/revoke")
+def admin_revoke_agent(request: Request, agent_id: str):
+    if not _is_admin(request):
+        return _admin_redirect()
+    try:
+        _revoke_agent(agent_id)
+    except HTTPException:
+        pass  # unknown id: nothing to change, page reload shows the truth
+    return RedirectResponse("/admin", status_code=303)
+
+
+@app.post("/admin/users/{user_id}/reset-password", response_class=HTMLResponse)
+def admin_reset_password(request: Request, user_id: str):
+    if not _is_admin(request):
+        return _admin_redirect()
+    try:
+        temp = _reset_password(user_id)
+    except HTTPException:
+        return RedirectResponse("/admin", status_code=303)
+    # The temp password is rendered exactly once, on this response, in the
+    # same once-secret block as invite codes.
+    return _admin_page(request, temp=temp)

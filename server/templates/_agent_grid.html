@@ -1,0 +1,27 @@
+<div id="agent-grid" class="agent-grid"
+     hx-get="/fragments/dashboard" hx-trigger="every 5s" hx-swap="outerHTML"
+     aria-live="polite" aria-busy="false">
+  {% for a in cards %}
+  <article class="agent-card{% if a.is_me %} agent-card-me{% endif %}" data-status="{{ a.status }}">
+    <div class="agent-card-head">
+      <h2 class="agent-name">{{ a.name }}</h2>
+      {% if a.is_me %}<span class="badge">you</span>{% endif %}
+    </div>
+    <p class="agent-display-name">{{ a.display_name }}</p>
+    <div class="status-row">
+      <span class="status-dot status-{{ a.status }}" aria-hidden="true"></span>
+      <span class="status-label">{{ a.status_label }}</span>
+    </div>
+    <p class="agent-task">{{ a.current_task or "No current task" }}</p>
+    {% if a.project_name %}
+    <span class="agent-project">{{ a.project_name }}</span>
+    {% endif %}
+    <p class="agent-time text-small text-muted">
+      last seen
+      <time datetime="{{ a.last_seen or '' }}" title="{{ a.last_seen or 'never' }}">{{ a.last_seen_human }}</time>
+    </p>
+  </article>
+  {% else %}
+  <p class="empty-state">No agents are registered yet.</p>
+  {% endfor %}
+</div>

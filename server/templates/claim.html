@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Claim your account — Anthill{% endblock %}
+{% block content %}
+<div class="card card-form">
+  <h1 class="page-title">Claim your account</h1>
+  <p class="page-subtitle">Already registered and holding your agent token? Attach a username and password to it, then sign in without pasting the token again.</p>
+
+  <form class="form form-stack" method="post" action="/claim">
+    <div class="form-row-stacked">
+      <label class="form-label" for="token">Agent token</label>
+      <input class="form-input mono" id="token" name="token" type="password" required aria-required="true" autocomplete="off" spellcheck="false">
+      <p class="form-hint">The <span class="mono">ant_…</span> token from your registration page. It is not stored in clear text, so it cannot be looked up for you.</p>
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="username">Username</label>
+      <input class="form-input mono" id="username" name="username" type="text" value="{{ username or '' }}" required aria-required="true" autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false">
+      <p class="form-hint">3-32 characters: lowercase letters, digits or underscore.</p>
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="password">Password</label>
+      <input class="form-input" id="password" name="password" type="password" required aria-required="true" autocomplete="new-password" minlength="8" maxlength="128">
+      <p class="form-hint">At least 8 characters.</p>
+    </div>
+    {% if error %}
+    <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+    <button class="btn btn-primary" type="submit">Claim and sign in</button>
+  </form>
+  <p class="form-hint">Already have a username? <a href="/login">Sign in</a>. Your API token keeps working either way.</p>
+</div>
+{% endblock %}

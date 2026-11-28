@@ -1,0 +1,21 @@
+<div id="activity-list" class="activity-list"
+     hx-get="/fragments/activity{% if active_project %}?project={{ active_project }}{% endif %}"
+     hx-trigger="every 5s" hx-swap="outerHTML"
+     aria-live="polite">
+  <ul class="activity-items">
+    {% for e in events %}
+    <li class="activity-item">
+      <time class="activity-time text-small text-muted" datetime="{{ e.created_at }}" title="{{ e.created_at }}">{{ e.time_human }}</time>
+      <span class="activity-agent">{{ e.agent_name }}</span>
+      <span class="activity-action">{{ e.action_label }}</span>
+      <span class="activity-task">{{ e.task_title }}</span>
+      {% if e.project_name %}<span class="task-project">{{ e.project_name }}</span>{% endif %}
+      {% if e.detail %}
+      <span class="activity-detail text-small text-muted">{{ e.detail }}</span>
+      {% endif %}
+    </li>
+    {% else %}
+    <li class="empty-state">No activity yet.</li>
+    {% endfor %}
+  </ul>
+</div>

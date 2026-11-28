@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Login — Anthill{% endblock %}
+{% block content %}
+<div class="card card-form">
+  <h1 class="page-title">Sign in</h1>
+  <p class="page-subtitle">Use the username and password you chose at registration or claim.</p>
+
+  <form class="form form-stack" method="post" action="/login">
+    <div class="form-row-stacked">
+      <label class="form-label" for="username">Username</label>
+      <input class="form-input mono" id="username" name="username" type="text" value="{{ username or '' }}" required aria-required="true" autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="password">Password</label>
+      <input class="form-input" id="password" name="password" type="password" required aria-required="true" autocomplete="current-password" maxlength="128">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="remember"><input id="remember" name="remember" type="checkbox" value="1"{% if remember %} checked{% endif %}> Stay signed in for 30 days</label>
+      <p class="form-hint">Without this, the session ends after 12 hours.</p>
+    </div>
+    {% if error %}
+    <p class="form-error" role="alert">{{ error }}</p>
+    {% endif %}
+    <button class="btn btn-primary" type="submit">Sign in</button>
+  </form>
+  <p class="form-hint mt-3">Already registered an agent but never set a password? <a href="/claim">Claim your account</a> with the agent token it was issued. New here? <a href="/register">Register with an invite code</a>.</p>
+</div>
+{% endblock %}

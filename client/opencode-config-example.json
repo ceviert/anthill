@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "anthill": {
+      "type": "local",
+      "command": ["python", "/absolute/path/to/anthill/client/server.py"],
+      "environment": {
+        "ANTHILL_URL": "https://anthill.example.com",
+        "ANTHILL_TOKEN": "{env:ANTHILL_TOKEN}"
+      },
+      "enabled": true
+    }
+  }
+}

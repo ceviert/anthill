@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Admin login — Anthill{% endblock %}
+{% block content %}
+<div class="card card-form">
+  <h1 class="page-title">Admin login</h1>
+  <p class="page-subtitle">Administrator accounts sign in with their username and password.</p>
+
+  {% if error %}
+  <p class="form-error" role="alert">{{ error }}</p>
+  {% endif %}
+
+  <form class="form form-stack" method="post" action="/admin/login">
+    <div class="form-row-stacked">
+      <label class="form-label" for="username">Username</label>
+      <input class="form-input mono" id="username" name="username" type="text" value="{{ username or '' }}" required aria-required="true" autocomplete="username" maxlength="32" autocapitalize="none" spellcheck="false">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="password">Password</label>
+      <input class="form-input" id="password" name="password" type="password" required aria-required="true" autocomplete="current-password" maxlength="128">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="remember"><input id="remember" name="remember" type="checkbox" value="1"{% if remember %} checked{% endif %}> Stay signed in for 30 days</label>
+    </div>
+    <button class="btn btn-primary" type="submit">Sign in</button>
+  </form>
+
+  <h2 class="section-title mt-4">Break-glass admin key</h2>
+  <p class="form-hint">Use the value of <span class="mono">ADMIN_KEY</span> from the server environment if no administrator account can sign in.</p>
+  <form class="form form-stack" method="post" action="/admin/login">
+    <div class="form-row-stacked">
+      <label class="form-label" for="admin_key">Admin key</label>
+      <input class="form-input mono" id="admin_key" name="admin_key" type="password" autocomplete="off" spellcheck="false">
+    </div>
+    <button class="btn btn-secondary" type="submit">Use admin key</button>
+  </form>
+</div>
+{% endblock %}

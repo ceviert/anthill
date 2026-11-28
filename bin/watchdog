@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# anthill watchdog: verifies the two critical health signals on this VPS and
+# pings the dead-man's monitor (healthchecks.io) with pass/fail. Activate by
+# setting the ping URL in /opt/anthill/.watchdog (mode 600, created empty).
+# Until the URL is set, every run just records status in the journal — no
+# alarm goes anywhere, so the monitor signup is the activation switch.
+set -uo pipefail
+
+FAILS=()
+now_epoch=$(date +%s)
+
+# 1. media tunnel: peer .4 (WSL) handshake must be < 300s old
+hs=$(sudo wg show wg0 latest-handshakes 2>/dev/null | awk '$1 ~ /PhBvhRF/ {print $2}')
+if [ -n "$hs" ] && [ $((now_epoch - hs)) -lt 300 ]; then
+    : # tunnel fresh
+else
+    FAILS+=("media tunnel peer .4 handshake stale (${hs:-none})")
+fi
+
+# 2. hub: /health must answer 200
+code=$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/health 2>/dev/null || echo 000)
+if [ "$code" != "200" ]; then
+    FAILS+=("anthill hub /health -> $code")
+fi
+
+if [ ${#FAILS[@]} -gt 0 ]; then
+    printf 'WATCHDOG FAIL: %s\n' "${FAILS[@]}"
+    EXIT=1
+else
+    echo "watchdog OK"
+    EXIT=0
+fi
+
+URL_FILE=/opt/anthill/.watchdog
+if [ -s "$URL_FILE" ]; then
+    URL=$(tr -d ' \n' < "$URL_FILE")
+    if [ $EXIT -eq 0 ]; then
+        curl -fsS --max-time 10 "$URL" >/dev/null 2>&1 || true
+    else
+        curl -fsS --max-time 10 "$URL/fail" >/dev/null 2>&1 || true
+    fi
+fi
+exit $EXIT

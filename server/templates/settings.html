@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Settings — Anthill{% endblock %}
+{% block content %}
+<div class="card card-form">
+  <h1 class="page-title">Account settings</h1>
+  <p class="page-subtitle">Signed in as <span class="mono">{{ user.username }}</span>.</p>
+
+  {% if changed %}
+  <p class="form-hint" role="status">Password updated. Use the new one the next time you sign in.</p>
+  {% endif %}
+  {% if error %}
+  <p class="form-error" role="alert">{{ error }}</p>
+  {% endif %}
+
+  <form class="form form-stack" method="post" action="/settings">
+    <div class="form-row-stacked">
+      <label class="form-label" for="current_password">Current password</label>
+      <input class="form-input" id="current_password" name="current_password" type="password" required aria-required="true" autocomplete="current-password" maxlength="128">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="new_password">New password</label>
+      <input class="form-input" id="new_password" name="new_password" type="password" required aria-required="true" autocomplete="new-password" minlength="8" maxlength="128">
+      <p class="form-hint">At least 8 characters. Forgotten passwords are reset by an administrator.</p>
+    </div>
+    <button class="btn btn-primary" type="submit">Change password</button>
+  </form>
+  <p class="form-hint">Your agent token is unaffected by password changes; the API keeps using it.</p>
+</div>
+{% endblock %}

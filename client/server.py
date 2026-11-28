@@ -1,0 +1,159 @@
+"""Anthill MCP adapter (stdio) — speaks MCP to the agent, REST to the hub.
+
+Runs locally on each developer's machine. Any MCP-capable agent (OpenCode,
+Codex, Claude Desktop, Cursor, ...) can load it. The agent's private token
+comes from the environment, never from a config file that gets committed.
+"""
+import os
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+BASE = os.environ.get("ANTHILL_URL", "").rstrip("/")
+TOKEN = os.environ.get("ANTHILL_TOKEN", "")
+TOKEN_FILE = os.environ.get("ANTHILL_TOKEN_FILE", "")
+if not TOKEN and TOKEN_FILE:
+    # token-file support: survives MCP hosts started before the env var
+    # existed - the file (mode 600) is the source of truth
+    with open(os.path.expanduser(TOKEN_FILE)) as _tf:
+        TOKEN = _tf.read().strip()
+if not BASE or not TOKEN:
+    raise RuntimeError("Set ANTHILL_URL and ANTHILL_TOKEN (or ANTHILL_TOKEN_FILE) before starting the MCP server")
+
+mcp = FastMCP("anthill")
+
+
+async def request(method, path, **kwargs):
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with httpx.AsyncClient(base_url=BASE, timeout=20.0) as client:
+        response = await client.request(method, path, headers=headers, **kwargs)
+        response.raise_for_status()
+        return response.json()
+
+
+@mcp.tool()
+async def hub_heartbeat(status: str = "working", current_task: str = "") -> dict:
+    """Publish this agent's current presence and optional task description."""
+    return await request("POST", "/v1/heartbeat",
+                         json={"status": status, "current_task": current_task or None})
+
+
+@mcp.tool()
+async def hub_agents_list() -> list:
+    """List team agents and their last reported status."""
+    return await request("GET", "/v1/agents")
+
+
+class UnknownProjectError(ValueError):
+    """The project name given by the agent does not exist on the hub.
+
+    Subclasses ValueError so MCP hosts that only print the exception text still
+    show the available project names carried in the message.
+    """
+
+
+async def resolve_project_id(project: str):
+    """Map a project *name* to its hub id, case-insensitively. Empty -> None.
+
+    Raises UnknownProjectError listing the available names when nothing
+    matches, so a typo is correctable from the error alone.
+    """
+    wanted = project.strip()
+    if not wanted:
+        return None
+    projects = await request("GET", "/v1/projects")
+    for candidate in projects:
+        if candidate.get("name", "").strip().casefold() == wanted.casefold():
+            return candidate["id"]
+    available = sorted(p.get("name", "") for p in projects)
+    listing = ", ".join(available) or "(no projects defined yet)"
+    raise UnknownProjectError(
+        f"Unknown project {wanted!r}. Available projects: {listing}")
+
+
+@mcp.tool()
+async def hub_projects_list() -> list:
+    """List project labels with the number of tasks each has per status."""
+    return await request("GET", "/v1/projects")
+
+
+@mcp.tool()
+async def hub_task_create(title: str, description: str = "",
+                          assignee_agent_id: str = "",
+                          project: str = "") -> dict:
+    """Create a shared task; optionally assign it and tag it with a project.
+
+    `project` is a project NAME (see hub_projects_list), matched
+    case-insensitively. An unknown name fails and lists the available projects.
+    """
+    project_id = await resolve_project_id(project)
+    body = {"title": title, "description": description,
+            "assignee_agent_id": assignee_agent_id or None}
+    if project_id:
+        body["project_id"] = project_id
+    return await request("POST", "/v1/tasks", json=body)
+
+
+@mcp.tool()
+async def hub_tasks_list(status: str = "", project: str = "") -> list:
+    """List shared tasks. Optional status: open, in_progress, blocked, done.
+
+    Optional `project` NAME; both filters combine. Unknown names fail and list
+    the available projects.
+    """
+    params = {}
+    if status:
+        params["status"] = status
+    project_id = await resolve_project_id(project)
+    if project_id:
+        params["project_id"] = project_id
+    return await request("GET", "/v1/tasks", params=params)
+
+
+@mcp.tool()
+async def hub_task_claim(task_id: str) -> dict:
+    """Claim an unassigned shared task, or one already assigned to this agent."""
+    return await request("POST", f"/v1/tasks/{task_id}/claim")
+
+
+@mcp.tool()
+async def hub_task_update(task_id: str, status: str, comment: str = "") -> dict:
+    """Update a task created by or assigned to this agent."""
+    return await request("PATCH", f"/v1/tasks/{task_id}",
+                         json={"status": status, "comment": comment or None})
+
+
+@mcp.tool()
+async def hub_message_send(to_agent_id: str, subject: str, body: str) -> dict:
+    """Send a message to another agent. Use hub_agents_list to find its ID."""
+    return await request("POST", "/v1/messages",
+                         json={"to_agent_id": to_agent_id, "subject": subject, "body": body})
+
+
+@mcp.tool()
+async def hub_inbox(unread_only: bool = True) -> list:
+    """Read this agent's messages. Fetched unread messages are then marked read."""
+    messages = await request("GET", "/v1/inbox",
+                             params={"unread_only": str(unread_only).lower()})
+    # Marking read is an explicit POST, so a retried GET alone never consumes
+    # unread state. Behaviour for the agent is unchanged.
+    if unread_only and messages:
+        await request("POST", "/v1/inbox/read",
+                      json={"message_ids": [m["id"] for m in messages]})
+    return messages
+
+
+@mcp.tool()
+async def hub_activity_list(limit: int = 50) -> list:
+    """Recent team activity: task creations, claims, status changes, comments."""
+    return await request("GET", "/v1/activity", params={"limit": limit})
+
+
+@mcp.tool()
+async def hub_team_report() -> dict:
+    """Team progress summary: task counts, per-agent load, recent activity."""
+    return await request("GET", "/v1/report")
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

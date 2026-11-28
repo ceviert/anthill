@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Activity — Anthill{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Activity</h1>
+    <p class="page-subtitle">Last 100 task events, newest first.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-small" href="/tasks">Tasks</a>
+    <a class="btn btn-secondary btn-small" href="/dashboard">Team</a>
+  </div>
+</div>
+
+{% with chips_href="/activity" %}{% include "_project_chips.html" %}{% endwith %}
+
+{% if error %}
+<div class="flash-message flash-message-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% include "_activity_list.html" %}
+{% endblock %}

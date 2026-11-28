@@ -1,0 +1,45 @@
+services:
+  hub:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    container_name: anthill-hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/hub.sqlite3
+      SESSION_SECRET: ${SESSION_SECRET}
+    ports:
+      - "127.0.0.1:8787:8000"
+    volumes:
+      - hub_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 100
+    init: true
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  hub_data:

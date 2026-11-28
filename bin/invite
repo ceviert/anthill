@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Create an anthill invitation and print the ready-to-send link.
+# Usage: bin/invite [hours]   (default 72, max 168)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+HOURS="${1:-72}"
+case "$HOURS" in (*[!0-9]*|'') echo "usage: bin/invite [hours 1-168]" >&2; exit 1;; esac
+if [ "$HOURS" -lt 1 ] || [ "$HOURS" -gt 168 ]; then
+  echo "hours must be 1-168" >&2; exit 1
+fi
+
+AK=$(grep '^ADMIN_KEY=' .env | cut -d= -f2-)
+if [ -z "$AK" ]; then echo "ADMIN_KEY missing in .env" >&2; exit 1; fi
+
+# Public URL prefix for the invite link. Override with PUBLIC_BASE_URL in
+# .env or the environment; defaults to the local port (fine for a trial).
+BASE_URL="${PUBLIC_BASE_URL:-$(grep '^PUBLIC_BASE_URL=' .env 2>/dev/null | cut -d= -f2- || true)}"
+BASE_URL="${BASE_URL:-http://localhost:8787}"
+BASE_URL="${BASE_URL%/}"
+
+resp=$(curl -fsS -X POST http://127.0.0.1:8787/v1/admin/invites \
+  -H "X-Admin-Key: $AK" -H 'Content-Type: application/json' \
+  -d "{\"expires_in_hours\":$HOURS}")
+
+CODE=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin)["invite_code"])')
+echo "Single-use invite, expires in ${HOURS}h. Send this link privately:"
+echo
+echo "  ${BASE_URL}/register#code=$CODE"
