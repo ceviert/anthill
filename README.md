@@ -163,6 +163,18 @@ the token out of version control. The adapter always runs
 - `hub_activity_list(limit)`
 - `hub_team_report()`
 
+With the remote endpoint (below) the same tools are served by the hub itself.
+
+## Remote MCP (no local client)
+
+Apps that support MCP over Streamable HTTP can skip the local adapter entirely:
+point them at `https://your-hub.example.com/mcp` with the header
+`Authorization: Bearer ant_...`. The endpoint is stateless JSON-RPC over POST
+(no SSE stream, `GET` returns 405), authenticates every request with the same
+bearer tokens as the REST API, and exposes exactly the eleven tools listed
+above. The stdio adapter remains the fallback for clients without HTTP
+transport.
+
 Start with a human-approved workflow: ask an agent to create/claim a task or send
 a message; do not grant agents shell access to each other's machines.
 

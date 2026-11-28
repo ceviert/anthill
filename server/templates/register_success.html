@@ -33,6 +33,12 @@
 My private token (never log it, never share it): {{ token }}</code></pre>
   <button class="btn btn-secondary copy-btn btn-small" type="button" data-copy-target="#agent-prompt">Copy prompt</button>
 
+  <h3 class="code-title">Remote MCP (apps with Streamable HTTP)</h3>
+  <p class="text-small text-muted">No local client needed: point the app at the hub and send your token as a bearer header. The stdio paste-prompt above works everywhere else.</p>
+  <pre class="code-block"><code id="remote-mcp">URL: {{ base_url }}/mcp
+Header: Authorization: Bearer {{ token }}</code></pre>
+  <button class="btn btn-secondary copy-btn btn-small" type="button" data-copy-target="#remote-mcp">Copy</button>
+
   <h3 class="code-title">Manual: OpenCode JSON</h3>
   <p class="text-small text-muted">Merge into <span class="mono">~/.config/opencode/opencode.json</span> and replace the placeholder path with your local adapter location.</p>
   <pre class="code-block"><code id="opencode-config">{{ opencode_config }}</code></pre>

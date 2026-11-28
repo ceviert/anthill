@@ -160,6 +160,9 @@ jobs:
           ANTHILL_URL=http://127.0.0.1:8787 \
           ANTHILL_TOKEN="$TOKEN" \
           python3 tests/mcp_smoke.py
+          ANTHILL_URL=http://127.0.0.1:8787 \
+          ANTHILL_TOKEN="$TOKEN" \
+          python3 tests/mcp_http_smoke.py
       - name: Container logs
         if: always()
         run: docker compose logs --tail=100

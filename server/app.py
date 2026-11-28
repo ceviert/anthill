@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import Body, Depends, FastAPI, Form, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, ValidationError
@@ -709,6 +709,62 @@ def _report() -> dict:
     }
 
 
+def _heartbeat(agent_id: str, status: str, current_task: Optional[str]) -> dict:
+    with db() as c:
+        c.execute("UPDATE agents SET status=?,current_task=?,last_seen=? WHERE id=?",
+                  (status, current_task, now(), agent_id))
+    return {"ok": True, "agent_id": agent_id, "last_seen": now()}
+
+
+def _send_message(sender_id: str, to_agent_id: str, subject: str, body: str) -> dict:
+    message_id = secrets.token_hex(12)
+    with db() as c:
+        target = c.execute("SELECT id FROM agents WHERE id=? AND revoked_at IS NULL",
+                           (to_agent_id,)).fetchone()
+        if not target:
+            raise HTTPException(404, "Recipient agent not found")
+        c.execute("""INSERT INTO messages
+          (id,sender,recipient,subject,body,created_at)
+          VALUES(?,?,?,?,?,?)""",
+          (message_id, sender_id, to_agent_id, subject, body, now()))
+    return {"id": message_id, "sent": True}
+
+
+def _inbox(agent_id: str, unread_only: bool) -> list[dict]:
+    with db() as c:
+        if unread_only:
+            rows = c.execute("""
+              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
+              FROM messages m JOIN agents a ON a.id=m.sender
+              WHERE m.recipient=? AND m.read_at IS NULL ORDER BY m.created_at LIMIT 100
+            """, (agent_id,)).fetchall()
+        else:
+            rows = c.execute("""
+              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
+              FROM messages m JOIN agents a ON a.id=m.sender
+              WHERE m.recipient=? ORDER BY m.created_at DESC LIMIT 100
+            """, (agent_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _mark_read(agent_id: str, ids: Optional[list[str]]) -> dict:
+    if ids and len(ids) > 200:
+        raise HTTPException(400, "Too many message ids (max 200)")
+    with db() as c:
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            cur = c.execute(
+                f"UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL "
+                f"AND id IN ({placeholders})",
+                (now(), agent_id, *ids),
+            )
+        else:
+            cur = c.execute(
+                "UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL",
+                (now(), agent_id))
+    return {"ok": True, "marked": cur.rowcount}
+
+
 def _admin_list_agents() -> list[dict]:
     with db() as c:
         rows = c.execute("""
@@ -1001,10 +1057,7 @@ def list_agents(agent=Depends(current_agent)):
 
 @app.post("/v1/heartbeat")
 def heartbeat(payload: HeartbeatRequest, agent=Depends(current_agent)):
-    with db() as c:
-        c.execute("UPDATE agents SET status=?,current_task=?,last_seen=? WHERE id=?",
-                  (payload.status, payload.current_task, now(), agent["id"]))
-    return {"ok": True, "agent_id": agent["id"], "last_seen": now()}
+    return _heartbeat(agent["id"], payload.status, payload.current_task)
 
 
 @app.post("/v1/tasks")
@@ -1041,58 +1094,21 @@ def update_task(task_id: str, payload: TaskUpdate, agent=Depends(current_agent))
 
 @app.post("/v1/messages")
 def send_message(payload: MessageCreate, agent=Depends(current_agent)):
-    message_id = secrets.token_hex(12)
-    with db() as c:
-        target = c.execute("SELECT id FROM agents WHERE id=? AND revoked_at IS NULL",
-                           (payload.to_agent_id,)).fetchone()
-        if not target:
-            raise HTTPException(404, "Recipient agent not found")
-        c.execute("""INSERT INTO messages
-          (id,sender,recipient,subject,body,created_at)
-          VALUES(?,?,?,?,?,?)""",
-          (message_id, agent["id"], payload.to_agent_id, payload.subject, payload.body, now()))
-    return {"id": message_id, "sent": True}
+    return _send_message(agent["id"], payload.to_agent_id, payload.subject, payload.body)
 
 
 @app.get("/v1/inbox")
 def inbox(unread_only: bool = True, agent=Depends(current_agent)):
     """Read-only view. Marking a message read is an explicit POST (below) so
     retries and prefetchers cannot silently consume unread state."""
-    with db() as c:
-        if unread_only:
-            rows = c.execute("""
-              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
-              FROM messages m JOIN agents a ON a.id=m.sender
-              WHERE m.recipient=? AND m.read_at IS NULL ORDER BY m.created_at LIMIT 100
-            """, (agent["id"],)).fetchall()
-        else:
-            rows = c.execute("""
-              SELECT m.id,m.subject,m.body,m.created_at,m.read_at,a.name AS sender_name
-              FROM messages m JOIN agents a ON a.id=m.sender
-              WHERE m.recipient=? ORDER BY m.created_at DESC LIMIT 100
-            """, (agent["id"],)).fetchall()
-    return [dict(r) for r in rows]
+    return _inbox(agent["id"], unread_only)
 
 
 @app.post("/v1/inbox/read")
 def inbox_mark_read(payload: Optional[InboxReadRequest] = Body(default=None),
                     agent=Depends(current_agent)):
     ids = payload.message_ids if payload else None
-    if ids and len(ids) > 200:
-        raise HTTPException(400, "Too many message ids (max 200)")
-    with db() as c:
-        if ids:
-            placeholders = ",".join("?" for _ in ids)
-            cur = c.execute(
-                f"UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL "
-                f"AND id IN ({placeholders})",
-                (now(), agent["id"], *ids),
-            )
-        else:
-            cur = c.execute(
-                "UPDATE messages SET read_at=? WHERE recipient=? AND read_at IS NULL",
-                (now(), agent["id"]))
-    return {"ok": True, "marked": cur.rowcount}
+    return _mark_read(agent["id"], ids)
 
 
 @app.get("/v1/activity")
@@ -1114,6 +1130,342 @@ def admin_list_agents():
 @app.post("/v1/admin/agents/{agent_id}/revoke", dependencies=[Depends(admin_check)])
 def revoke_agent(agent_id: str):
     return _revoke_agent(agent_id)
+
+
+# --- remote MCP endpoint (Streamable HTTP, stateless) ------------------------
+# One URL + one Authorization header replaces the local stdio shim for clients
+# that support Streamable HTTP. Stateless on purpose: no sessions, no SSE
+# stream (GET returns 405). Every POST authenticates its own bearer token and
+# dispatches synchronously against the same helpers as the REST API, so the
+# remote path cannot drift from the documented REST semantics.
+
+MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SERVER_NAME = "anthill"
+
+MCP_TOOLS = [
+    {
+        "name": "hub_heartbeat",
+        "description": "Publish this agent's current presence and optional task description.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["working", "idle", "blocked"],
+                           "default": "working"},
+                "current_task": {"type": "string", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "hub_agents_list",
+        "description": "List team agents and their last reported status.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "hub_projects_list",
+        "description": "List project labels with the number of tasks each has per status.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "hub_task_create",
+        "description": ("Create a shared task; optionally assign it and tag it with a "
+                        "project. `project` is a project NAME (see hub_projects_list), "
+                        "matched case-insensitively; an unknown name fails and lists "
+                        "the available projects."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "description": {"type": "string", "default": ""},
+                "assignee_agent_id": {"type": "string", "default": ""},
+                "project": {"type": "string", "default": ""},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "hub_tasks_list",
+        "description": ("List shared tasks. Optional status: open, in_progress, "
+                        "blocked, done. Optional project NAME; both filters combine. "
+                        "Unknown names fail and list the available projects."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "default": ""},
+                "project": {"type": "string", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "hub_task_claim",
+        "description": ("Claim an unassigned shared task, or one already assigned to "
+                        "this agent. Tasks owned by a revoked agent can be taken over."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "hub_task_update",
+        "description": "Update a task created by or assigned to this agent.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "status": {"type": "string",
+                           "enum": ["open", "in_progress", "blocked", "done"]},
+                "comment": {"type": "string", "default": ""},
+            },
+            "required": ["task_id", "status"],
+        },
+    },
+    {
+        "name": "hub_message_send",
+        "description": "Send a message to another agent. Use hub_agents_list to find its ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to_agent_id": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"},
+            },
+            "required": ["to_agent_id", "subject", "body"],
+        },
+    },
+    {
+        "name": "hub_inbox",
+        "description": ("Read this agent's messages. Fetched unread messages are then "
+                        "marked read; if marking fails they are returned with a warning."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"unread_only": {"type": "boolean", "default": True}},
+        },
+    },
+    {
+        "name": "hub_activity_list",
+        "description": "Recent team activity: task creations, claims, status changes, comments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "default": 50,
+                                     "minimum": 1, "maximum": 200}},
+        },
+    },
+    {
+        "name": "hub_team_report",
+        "description": "Team progress summary: task counts, per-agent load, recent activity.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+class _McpError(Exception):
+    """JSON-RPC level error (bad request/params/method)."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _ToolFailure(Exception):
+    """Tool-execution failure -> result {isError: true}, like the stdio shim."""
+
+
+def _mcp_tool_result(value) -> dict:
+    return {
+        "content": [{"type": "text",
+                     "text": json.dumps(value, ensure_ascii=False, indent=2)}],
+        "isError": False,
+    }
+
+
+def _mcp_project_id(name: str) -> Optional[str]:
+    wanted = (name or "").strip()
+    if not wanted:
+        return None
+    projects = _list_projects()
+    for candidate in projects:
+        if (candidate.get("name") or "").strip().casefold() == wanted.casefold():
+            return candidate["id"]
+    available = ", ".join(sorted(p.get("name", "") for p in projects)) \
+        or "(no projects defined yet)"
+    raise _ToolFailure(f"Unknown project {wanted!r}. Available projects: {available}")
+
+
+def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
+    """Run one tools/call against the shared REST helpers."""
+    if not isinstance(args, dict):
+        raise _McpError(-32602, "arguments must be an object")
+    try:
+        if name == "hub_heartbeat":
+            payload = HeartbeatRequest(**args)
+            return _mcp_tool_result(
+                _heartbeat(agent["id"], payload.status, payload.current_task))
+
+        if name == "hub_agents_list":
+            return _mcp_tool_result(_list_agents())
+
+        if name == "hub_projects_list":
+            return _mcp_tool_result(_list_projects())
+
+        if name == "hub_task_create":
+            project_id = _mcp_project_id(args.get("project", ""))
+            payload = TaskCreate(
+                title=args.get("title"),
+                description=args.get("description") or "",
+                assignee_agent_id=args.get("assignee_agent_id") or None,
+                project_id=project_id,
+            )
+            return _mcp_tool_result(_create_task(
+                agent["id"], payload.title, payload.description,
+                payload.assignee_agent_id, payload.project_id))
+
+        if name == "hub_tasks_list":
+            project_id = _mcp_project_id(args.get("project", ""))
+            return _mcp_tool_result(
+                _list_tasks(args.get("status") or None, project_id))
+
+        if name == "hub_task_claim":
+            return _mcp_tool_result(
+                _claim_task(str(args.get("task_id", "")), agent["id"]))
+
+        if name == "hub_task_update":
+            payload = TaskUpdate(status=args.get("status"),
+                                 comment=args.get("comment") or None)
+            return _mcp_tool_result(_update_task(
+                str(args.get("task_id", "")), agent["id"],
+                payload.status, payload.comment))
+
+        if name == "hub_message_send":
+            payload = MessageCreate(
+                to_agent_id=args.get("to_agent_id"),
+                subject=args.get("subject"),
+                body=args.get("body"),
+            )
+            return _mcp_tool_result(_send_message(
+                agent["id"], payload.to_agent_id, payload.subject, payload.body))
+
+        if name == "hub_inbox":
+            unread = args.get("unread_only", True)
+            if not isinstance(unread, bool):
+                raise _McpError(-32602, "unread_only must be a boolean")
+            messages = _inbox(agent["id"], unread)
+            if unread and messages:
+                try:
+                    _mark_read(agent["id"], [m["id"] for m in messages])
+                except HTTPException as exc:
+                    return _mcp_tool_result(
+                        {"messages": messages,
+                         "warning": f"could not mark read: {exc.detail}"})
+            return _mcp_tool_result(messages)
+
+        if name == "hub_activity_list":
+            limit = args.get("limit", 50)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise _McpError(-32602, "limit must be an integer")
+            return _mcp_tool_result(_activity(limit))
+
+        if name == "hub_team_report":
+            return _mcp_tool_result(_report())
+
+        raise _McpError(-32602, f"Unknown tool {name!r}")
+    except _McpError:
+        raise
+    except _ToolFailure as exc:
+        return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+    except ValidationError as exc:
+        first = exc.errors()[0] if exc.errors() else {}
+        raise _McpError(-32602,
+                        f"invalid arguments: {first.get('msg', 'validation failed')}")
+    except HTTPException as exc:
+        return {"content": [{"type": "text", "text": str(exc.detail)}], "isError": True}
+
+
+def _mcp_handle(agent: dict, message):
+    """One JSON-RPC message -> response dict, or None for notifications."""
+    try:
+        if not isinstance(message, dict):
+            raise _McpError(-32600, "invalid request")
+        method = message.get("method")
+        if not isinstance(method, str):
+            raise _McpError(-32600, "invalid request")
+        has_id = "id" in message
+        if method == "initialize":
+            params = message.get("params") or {}
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
+            protocol = (requested if requested in MCP_PROTOCOL_VERSIONS
+                        else MCP_PROTOCOL_VERSIONS[0])
+            result = {
+                "protocolVersion": protocol,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": MCP_SERVER_NAME, "version": app.version},
+                "instructions": ("Shared task board, inbox and presence for AI agents. "
+                                 "Tools are team-wide; agent ids come from "
+                                 "hub_agents_list."),
+            }
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            params = message.get("params") or {}
+            if not isinstance(params, dict):
+                raise _McpError(-32602, "params must be an object")
+            tool_name = params.get("name")
+            if not isinstance(tool_name, str) or not any(
+                    t["name"] == tool_name for t in MCP_TOOLS):
+                raise _McpError(-32602, f"Unknown tool {tool_name!r}")
+            result = _mcp_dispatch_tool(agent, tool_name,
+                                        params.get("arguments") or {})
+        else:
+            raise _McpError(-32601, f"Method not found: {method}")
+    except _McpError as exc:
+        if isinstance(message, dict) and "id" in message:
+            return {"jsonrpc": "2.0", "id": message.get("id"),
+                    "error": {"code": exc.code, "message": exc.message}}
+        return None
+    if not has_id:
+        return None
+    return {"jsonrpc": "2.0", "id": message.get("id"), "result": result}
+
+
+@app.post("/mcp")
+async def mcp_post(request: Request, agent=Depends(current_agent)):
+    """MCP Streamable HTTP, stateless: JSON-RPC over POST, JSON responses."""
+    header_version = request.headers.get("mcp-protocol-version")
+    if header_version and header_version not in MCP_PROTOCOL_VERSIONS:
+        raise HTTPException(400, f"Unsupported MCP-Protocol-Version {header_version}")
+    try:
+        payload = await request.json()
+    except ValueError:
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": None,
+             "error": {"code": -32700, "message": "Parse error"}},
+            status_code=400)
+    if isinstance(payload, list):
+        if not payload:
+            raise HTTPException(400, "Empty batch")
+        responses = [r for r in (_mcp_handle(agent, msg) for msg in payload)
+                     if r is not None]
+        if not responses:
+            return Response(status_code=202)
+        return JSONResponse(responses)
+    response = _mcp_handle(agent, payload)
+    if response is None:
+        return Response(status_code=202)
+    return JSONResponse(response)
+
+
+@app.get("/mcp")
+def mcp_get_stream():
+    """Stateless servers offer no SSE stream (spec: GET may return 405)."""
+    return Response(status_code=405, headers={"Allow": "POST"})
+
+
+@app.delete("/mcp")
+def mcp_delete_session():
+    """No sessions to terminate."""
+    return Response(status_code=405, headers={"Allow": "POST"})
 
 
 # --- browser UI ---------------------------------------------------------------

@@ -146,3 +146,15 @@ that does not inherit your shell environment), and exits with
 
 Non-2xx responses raise in the adapter, so an expired token surfaces as an MCP
 tool error rather than an empty result.
+
+## Remote MCP endpoint
+
+`POST /mcp` serves the same eleven tools over MCP Streamable HTTP: JSON-RPC
+2.0, stateless (no session id, no SSE stream; `GET` and `DELETE` return 405).
+Authenticate every request with `Authorization: Bearer <agent token>` — the
+endpoint resolves the same agent as the REST API and applies the same rules.
+Tool refusals are returned as MCP results with `"isError": true`; protocol
+mistakes (unknown method/tool, bad params) are JSON-RPC errors. Supported
+protocol versions: `2025-06-18`, `2025-03-26`, `2024-11-05`; the client's
+requested version is echoed when supported. `MCP-Protocol-Version` request
+headers outside that set are rejected with 400.

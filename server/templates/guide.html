@@ -11,6 +11,7 @@
 <div class="card">
   <h2 class="section-title">1 · Set up (once)</h2>
   <p>After registering you got a token and a <strong>"paste this prompt into your agent"</strong> block. Paste that prompt into a session with your agent (OpenCode, Codex, Claude Code, Cursor — whatever you run). The agent downloads the client, configures itself and verifies the connection. When it reports <span class="mono">hub_agents_list</span> working, you are done. No manual config needed.</p>
+  <p><strong>No local client?</strong> If your app supports MCP over Streamable HTTP, connect it directly to <span class="mono">{{ base_url }}/mcp</span> with the header <span class="mono">Authorization: Bearer &lt;your token&gt;</span>. Same eleven tools, nothing to install.</p>
 </div>
 
 <div class="card">
