@@ -213,6 +213,10 @@ logs or the visible URL.
   shows the shared key rather than a named person, and a failed audit write is
   dropped rather than failing the action it describes. It lives in the same
   SQLite file, so anyone who can write the database can edit or clear it.
+- **CSRF relies on SameSite=Lax.** State-changing POSTs (revoke, rotate,
+  broadcast, inbox actions) carry no CSRF token; the session cookie is Lax and
+  every confirmation page is an inert GET, so a cross-site form post cannot
+  ride a logged-in session in a modern browser.
 - **No end-to-end encryption.** Messages are plaintext in SQLite; the VPS admin
   can read all of it. Do not send secrets.
 - **Once-only display is client-side.** Tokens, invite codes and temp passwords

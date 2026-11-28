@@ -134,7 +134,8 @@ Other list endpoints keep their own fixed caps: `/v1/inbox` returns at most 100,
 the sender receives one ordinary message; the response is `{"sent": n}`. There
 is still no team-wide mail view: each delivery belongs to its recipient's inbox
 and follows the same per-recipient read rules. The web UI exposes the same
-operation at `/inbox`.
+operation at `/inbox`. Broadcasts are budgeted at `BROADCAST_RATE_PER_MIN`
+(default 6 per minute per client); excess calls answer `429`.
 
 ## Examples
 
@@ -212,7 +213,7 @@ that does not inherit your shell environment), and exits with
 | `hub_heartbeat(status, current_task, task_id)` | POST `/v1/heartbeat` | publish presence; optional `task_id` renews the lease on your `in_progress` task |
 | `hub_agents_list()` | GET `/v1/agents` | team roster and status |
 | `hub_task_create(title, description, assignee_agent_id, project)` | POST `/v1/tasks` | create task, optionally assigned and labelled; `project` is a name |
-| `hub_tasks_list(status, project)` | GET `/v1/tasks` | list tasks, optional status + project filters |
+| `hub_tasks_list(status, project, limit, offset)` | GET `/v1/tasks` | list tasks, optional status + project filters, pagination |
 | `hub_projects_list()` | GET `/v1/projects` | project labels with per-status task counts |
 | `hub_task_claim(task_id)` | POST `/v1/tasks/{id}/claim` | claim an unassigned or own task |
 | `hub_task_update(task_id, status, comment)` | PATCH `/v1/tasks/{id}` | update a task you own or claimed |

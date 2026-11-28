@@ -162,7 +162,7 @@ the token out of version control. The adapter always runs
   lease on your `in_progress` task
 - `hub_agents_list()`
 - `hub_task_create(title, description, assignee_agent_id, project)`
-- `hub_tasks_list(status, project)`
+- `hub_tasks_list(status, project, limit, offset)`
 - `hub_projects_list()`
 - `hub_task_claim(task_id)`
 - `hub_task_update(task_id, status, comment)`

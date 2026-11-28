@@ -125,11 +125,13 @@ async def hub_task_create(title: str, description: str = "",
 
 
 @mcp.tool()
-async def hub_tasks_list(status: str = "", project: str = "") -> list:
+async def hub_tasks_list(status: str = "", project: str = "",
+                         limit: int = 0, offset: int = 0) -> list:
     """List shared tasks. Optional status: open, in_progress, blocked, done.
 
     Optional `project` NAME; both filters combine. Unknown names fail and list
-    the available projects.
+    the available projects. `limit` (1-500, 0 = server default 100) and
+    `offset` page through the newest-first list.
     """
     params = {}
     if status:
@@ -137,6 +139,10 @@ async def hub_tasks_list(status: str = "", project: str = "") -> list:
     project_id = await resolve_project_id(project)
     if project_id:
         params["project_id"] = project_id
+    if limit:
+        params["limit"] = limit
+    if offset:
+        params["offset"] = offset
     return await request("GET", "/v1/tasks", params=params)
 
 

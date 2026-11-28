@@ -198,9 +198,11 @@ def revoke(agent_id):
 
 
 def cleanup():
-    """Leave the hub as we found it. Runs on every exit path (atexit), so a
-    crash halfway through still revokes what was created. Agents are always
-    revoked; row deletion happens only when ANTHILL_CLEANUP=1."""
+    """Leave no agent/user/task/message/project residue behind. Runs on
+    every exit path (atexit), so a crash halfway through still revokes what
+    was created. Agents are always revoked; row deletion happens only when
+    ANTHILL_CLEANUP=1. The admin_audit table is intentionally append-only and
+    is never purged by the suite."""
     revoked = 0
     for agent_id in sorted({a for a in agents.values() if a}
                            | {a for a in strays.values() if a}):
@@ -392,12 +394,17 @@ lease_code, lease_task = req("POST", "/v1/tasks", token=tokens["er"],
                                    "description": ""})
 lease_id = lease_task.get("id", "") if isinstance(lease_task, dict) else ""
 lease_claim, lease_row, lease_expired_write, lease_reclaim = 0, None, False, 0
+lease_creator_block = 0
 reclaimed = {}
 if lease_id:
     lease_claim, _ = req("POST", f"/v1/tasks/{lease_id}/claim", token=tokens["bravo"])
     _, lease_rows = req("GET", "/v1/tasks", token=tokens["er"])
     lease_row = (next((t for t in lease_rows if t.get("id") == lease_id), None)
                  if isinstance(lease_rows, list) else None)
+    # While bravo owns it, er (the creator) must not be able to yank the
+    # status out from under the new owner.
+    lease_creator_block, _ = req("PATCH", f"/v1/tasks/{lease_id}",
+                                 token=tokens["er"], body={"status": "open"})
     # Test hook: a lease in the past is what a crashed agent looks like. The
     # id is server-generated hex, so the literal is safe to inline.
     lease_expired_write = admin_db(
@@ -405,30 +412,43 @@ if lease_id:
         f"WHERE id='{lease_id}'")
     lease_reclaim, reclaimed = req("POST", f"/v1/tasks/{lease_id}/claim",
                                    token=tokens["er"])
-check("18b expired lease frees the task for another agent",
+check("18b expired lease frees the task; creator cannot clobber the owner",
       bool(lease_id) and lease_claim == 200
       and lease_row is not None and lease_row.get("lease_expires_at") is not None
+      and lease_creator_block == 403
       and lease_expired_write and lease_reclaim == 200
       and isinstance(reclaimed, dict)
       and reclaimed.get("assignee_agent_id") == agents["er"],
       f"create={lease_code} claim={lease_claim} leased={lease_row} "
-      f"expired_write={lease_expired_write} reclaim={lease_reclaim}")
+      f"creator_block={lease_creator_block} expired_write={lease_expired_write} "
+      f"reclaim={lease_reclaim}")
 
 # 18c. A heartbeat naming a task renews its lease only for the assignee; the
 # same call from a non-owner is refused (it must not extend someone else's
 # reservation).
-hb_owner, hb_lease, hb_other = 0, None, 0
+hb_owner, hb_lease, hb_db_lease, hb_other = 0, None, None, 0
 if lease_id:
     hb_owner, hb = req("POST", "/v1/heartbeat", token=tokens["er"],
                        body={"status": "working", "current_task": "lease renewal",
                              "task_id": lease_id})
     hb_lease = hb.get("lease_expires_at") if isinstance(hb, dict) else None
+    # The renewal must be a DB write, not just a pretty response: re-read the
+    # task and require a strictly later lease than 18b's reclaim stored.
+    _, hb_rows = req("GET", "/v1/tasks", token=tokens["er"])
+    hb_row = (next((t for t in hb_rows if t.get("id") == lease_id), None)
+              if isinstance(hb_rows, list) else None)
+    hb_db_lease = hb_row.get("lease_expires_at") if hb_row else None
     hb_other, _ = req("POST", "/v1/heartbeat", token=tokens["bravo"],
                       body={"status": "working", "task_id": lease_id})
-check("18c heartbeat renews the lease; non-owner -> 409",
+check("18c heartbeat renews the lease in the DB; non-owner -> 409",
       bool(lease_id) and hb_owner == 200 and hb_lease is not None
+      and hb_db_lease == hb_lease
+      and lease_row is not None
+      and str(hb_db_lease) > str(lease_row.get("lease_expires_at"))
       and hb_other == 409,
-      f"owner={hb_owner} lease={hb_lease!r} non_owner={hb_other}")
+      f"owner={hb_owner} lease={hb_lease!r} db={hb_db_lease!r} "
+      f"before={lease_row.get('lease_expires_at') if lease_row else None} "
+      f"non_owner={hb_other}")
 
 # 18d. limit/offset page through the newest-first list; limit=0 is out of
 # contract (422 from the query validation), not a quiet "no rows".
@@ -441,18 +461,25 @@ page_created = {tid for tid in page_tasks if tid}
 code_page1, page1 = req("GET", "/v1/tasks?limit=1", token=tokens["er"])
 code_page2, page2 = req("GET", "/v1/tasks?limit=1&offset=1", token=tokens["er"])
 code_page0, _ = req("GET", "/v1/tasks?limit=0", token=tokens["er"])
+code_page_big, _ = req("GET", "/v1/tasks?limit=501", token=tokens["er"])
+code_page_far, page_far = req("GET", "/v1/tasks?limit=1&offset=100000",
+                              token=tokens["er"])
 page1_ids = [t.get("id") for t in page1] if isinstance(page1, list) else []
 page2_ids = [t.get("id") for t in page2] if isinstance(page2, list) else []
-check("18d limit/offset paginate the list; limit=0 -> 422",
+check("18d limit/offset paginate the list; bounds -> 422/empty page",
       len(page_created) == 3 and code_page1 == 200 and len(page1_ids) == 1
       and code_page2 == 200 and len(page2_ids) == 1
-      and page1_ids[0] != page2_ids[0] and code_page0 == 422,
+      and page1_ids[0] != page2_ids[0] and code_page0 == 422
+      and code_page_big == 422
+      and code_page_far == 200 and page_far == [],
       f"created={sorted(page_created)} page1={page1_ids} page2={page2_ids} "
-      f"limit0={code_page0}")
+      f"limit0={code_page0} limit501={code_page_big} far={code_page_far}")
 
-# 18e. Broadcast fans out to active agents other than the sender. Only bravo
-# is a guaranteed recipient here (charlie is revoked), so sent >= 1 plus
-# delivery is the assertion; a shared hub with live agents sends more.
+# 18e. Broadcast fan-out: every ACTIVE agent except the sender gets exactly
+# one row; the sender gets none and revoked agents get none. The expected
+# count comes from the live roster, so this holds on a shared hub too.
+_, active_now = req("GET", "/v1/agents", token=tokens["er"])
+active_count = len(active_now) if isinstance(active_now, list) else -1
 broadcast_subject = "acceptance broadcast"
 code_bc, bc = req("POST", "/v1/broadcast", token=tokens["er"],
                   body={"subject": broadcast_subject,
@@ -461,14 +488,23 @@ bc_sent = bc.get("sent") if isinstance(bc, dict) else None
 code_binbox, b_inbox = req("GET", "/v1/inbox", token=tokens["bravo"])
 bc_delivered = (any(m.get("subject") == broadcast_subject for m in b_inbox)
                 if isinstance(b_inbox, list) else False)
-check("18e broadcast reaches the other active agents",
-      code_bc == 200 and isinstance(bc_sent, int) and bc_sent >= 1
-      and code_binbox == 200 and bc_delivered,
-      f"code={code_bc} sent={bc_sent} bravo={bc_delivered}")
+code_einbox, e_inbox = req("GET", "/v1/inbox", token=tokens["er"])
+bc_self = (any(m.get("subject") == broadcast_subject for m in e_inbox)
+           if isinstance(e_inbox, list) else True)
+charlie_rows = admin_db_value(
+    "SELECT count(*) FROM messages "
+    f"WHERE subject='{broadcast_subject}' AND recipient='{agents['charlie']}'")
+check("18e broadcast reaches active agents, not the sender or the revoked",
+      code_bc == 200 and active_count >= 2 and bc_sent == active_count - 1
+      and code_binbox == 200 and bc_delivered
+      and code_einbox == 200 and bc_self is False
+      and charlie_rows == 0,
+      f"code={code_bc} sent={bc_sent} active={active_count} "
+      f"bravo={bc_delivered} self={bc_self} charlie_rows={charlie_rows}")
 
 # 18f. Admin rotation: the replacement token is returned once and works, the
-# old bearer is dead immediately. bravo is later reused by 19i (revocation),
-# so the live token is stored back for any check that still needs it.
+# old bearer is dead immediately. tokens["bravo"] is updated so any later
+# check holding the token keeps working (19i revokes by id).
 old_bravo_token = tokens["bravo"]
 code_rot, rot = req("POST", f"/v1/admin/agents/{agents['bravo']}/rotate", admin=True)
 new_bravo_token = rot.get("agent_token", "") if isinstance(rot, dict) else ""
@@ -580,10 +616,15 @@ check("19h re-claiming own done task -> 409 with done detail",
       f"create={code} redone={code_redone} detail={redo_detail}")
 
 # bravo still owns the check-11 task and is not yet revoked here: an active
-# assignee's task must stay unstealable (guards the takeover condition).
+# assignee's task must stay unstealable. Renew its lease first so a long run
+# (restart checks etc.) cannot age the lease past TASK_LEASE_SECONDS and make
+# the claim legitimately legal.
+renew_code, _ = req("POST", "/v1/heartbeat", token=tokens["bravo"],
+                    body={"status": "working", "task_id": task_id})
 code_steal, _ = req("POST", f"/v1/tasks/{task_id}/claim", token=tokens["er"])
-check("19j active assignee's task cannot be stolen", code_steal == 409,
-      f"code={code_steal}")
+check("19j active assignee's task cannot be stolen",
+      renew_code == 200 and code_steal == 409,
+      f"renew={renew_code} code={code_steal}")
 
 code, takeover = req("POST", "/v1/tasks", token=tokens["er"],
                      body={"title": "acceptance: takeover", "description": "",

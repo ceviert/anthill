@@ -655,10 +655,10 @@ def _claim_task(task_id: str, agent_id: str) -> dict:
         if not row:
             raise HTTPException(404, "Task not found")
         assignee = row["assignee"]
-        # Re-claiming your own finished task cannot succeed (the UPDATE below
-        # refuses status='done'); say so instead of burning the claim_race
-        # message, which only ever suggests a pointless "refresh and retry".
-        if assignee == agent_id and row["status"] == "done":
+        # Claiming any finished task cannot succeed (the UPDATE below refuses
+        # status='done'); say so instead of falling into the takeover path and
+        # reporting a fake "claimed concurrently".
+        if row["status"] == "done":
             raise HTTPException(409, "Task is already done; reopen it with an update first")
         taken_over = False
         if assignee not in (None, agent_id):
@@ -706,6 +706,14 @@ def _update_task(task_id: str, agent_id: str, status: str,
             raise HTTPException(404, "Task not found")
         if row["created_by"] != agent_id and row["assignee"] != agent_id:
             raise HTTPException(403, "Only task creator or assignee can update this task")
+        if (row["created_by"] == agent_id
+                and row["assignee"] not in (None, agent_id)
+                and row["status"] == "in_progress"
+                and status != row["status"]):
+            # A creator who lost the task to a lease reclaim must not clobber
+            # the new owner's work; the assignee drives the state now.
+            raise HTTPException(
+                403, "Task is in progress by another agent; only the assignee can change its status")
         # A lease only exists while the task is actively owned. Any move away
         # from in_progress clears it, so a reopened task is immediately
         # claimable again.
@@ -798,13 +806,16 @@ def _heartbeat(agent_id: str, status: str, current_task: Optional[str],
     task_id = (task_id or "").strip() or None
     stamp = now()
     result = {"ok": True, "agent_id": agent_id, "last_seen": stamp}
-    # A heartbeat that renews a lease must read and write the task together,
-    # so it takes the write lock; a plain presence heartbeat stays a cheap
-    # single-row UPDATE.
-    with db(immediate=bool(task_id)) as c:
+    # Presence commits on its own: a lease refusal must not roll the status
+    # write back, or a crashed-and-reclaimed owner would keep a stale badge
+    # forever while its heartbeats keep 409ing.
+    with db() as c:
         c.execute("UPDATE agents SET status=?,current_task=?,last_seen=? WHERE id=?",
                   (status, current_task, stamp, agent_id))
-        if task_id:
+    if task_id:
+        # Lease renewal reads and writes the task together under the write
+        # lock; a refusal here leaves the presence write committed.
+        with db(immediate=True) as c:
             task = c.execute("SELECT assignee,status FROM tasks WHERE id=?",
                              (task_id,)).fetchone()
             if not task:
@@ -814,8 +825,8 @@ def _heartbeat(agent_id: str, status: str, current_task: Optional[str],
             lease = _lease_expiry()
             c.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?",
                       (lease, task_id))
-            result["task_id"] = task_id
-            result["lease_expires_at"] = lease
+        result["task_id"] = task_id
+        result["lease_expires_at"] = lease
     return result
 
 
@@ -924,9 +935,13 @@ def _rotate_agent_token(agent_id: str) -> dict:
     mirroring registration."""
     token = "ant_" + secrets.token_urlsafe(32)
     with db(immediate=True) as c:
-        row = c.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
+        row = c.execute("SELECT id, revoked_at FROM agents WHERE id=?",
+                        (agent_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Agent not found")
+        if row["revoked_at"] is not None:
+            raise HTTPException(
+                409, "Agent is revoked; rotation cannot restore it")
         c.execute("UPDATE agents SET token_hash=? WHERE id=?",
                   (digest(token), agent_id))
     return {"agent_id": agent_id, "agent_token": token}
@@ -941,15 +956,16 @@ def _audit(actor: str, action: str, target: str, detail: str = "") -> None:
               (id,actor,action,target,detail,created_at) VALUES(?,?,?,?,?,?)""",
               (secrets.token_hex(12), actor or "", action, target or "",
                detail or "", now()))
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        # Never undo the action it describes, but do not fail silently forever.
+        print(f"admin audit write failed: {action} {target}: {exc}")
 
 
 def _list_audit(limit: int = 50) -> list[dict]:
     with db() as c:
         rows = c.execute("""
           SELECT created_at, actor, action, target
-          FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT ?
+          FROM admin_audit ORDER BY created_at DESC, rowid DESC LIMIT ?
         """, (max(1, min(int(limit), 200)),)).fetchall()
     return [dict(r) for r in rows]
 
@@ -1027,6 +1043,9 @@ _LOGIN_WINDOW = 60.0
 # the per-username lockout below, which is the credential-level protection.
 _LOGIN_RATE = int(os.getenv("LOGIN_RATE_PER_MIN", "30"))
 _login_hits: dict[str, deque] = defaultdict(deque)
+# Broadcasts fan out to every inbox; keep a per-client budget like logins.
+_BROADCAST_RATE = int(os.getenv("BROADCAST_RATE_PER_MIN", "6"))
+_broadcast_hits: dict[str, deque] = defaultdict(deque)
 
 
 def _client_key(request: Request) -> str:
@@ -1254,7 +1273,7 @@ def create_task(payload: TaskCreate, agent=Depends(current_agent)):
 @app.get("/v1/tasks")
 def list_tasks(status: Optional[str] = None, project_id: Optional[str] = None,
                limit: int = Query(default=100, ge=1, le=500),
-               offset: int = Query(default=0, ge=0),
+               offset: int = Query(default=0, ge=0, le=100000),
                agent=Depends(current_agent)):
     return _list_tasks(status, project_id, limit=limit, offset=offset)
 
@@ -1285,7 +1304,9 @@ def send_message(payload: MessageCreate, agent=Depends(current_agent)):
 
 
 @app.post("/v1/broadcast")
-def broadcast(payload: BroadcastRequest, agent=Depends(current_agent)):
+def broadcast(payload: BroadcastRequest, request: Request,
+              agent=Depends(current_agent)):
+    _throttle(_broadcast_hits, request, _BROADCAST_RATE, 60.0, "broadcasts")
     return _broadcast(agent["id"], payload.subject, payload.body)
 
 
@@ -1411,6 +1432,9 @@ MCP_TOOLS = [
             "properties": {
                 "status": {"type": "string", "default": ""},
                 "project": {"type": "string", "default": ""},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500,
+                          "default": 100},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
             },
         },
     },
@@ -1564,9 +1588,16 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
                 payload.assignee_agent_id, project_id))
 
         if name == "hub_tasks_list":
+            limit = args.get("limit", 100)
+            offset = args.get("offset", 0)
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise _McpError(-32602, "limit must be an integer")
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise _McpError(-32602, "offset must be a non-negative integer")
             project_id = _mcp_project_id(args.get("project"))
             return _mcp_tool_result(
-                _list_tasks(args.get("status") or None, project_id))
+                _list_tasks(args.get("status") or None, project_id,
+                            limit=limit, offset=offset))
 
         if name == "hub_task_claim":
             return _mcp_tool_result(
@@ -2271,9 +2302,10 @@ def _tasks_page(request: Request, agent: dict, error: Optional[str] = None,
                 or (t["assignee"] not in (None, agent["id"])
                     and t["status"] != "done"
                     and (bool(t.get("assignee_revoked_at"))
-                         or _lease_expired(t.get("lease_expires_at"))))
+                         or (t["status"] == "in_progress"
+                             and _lease_expired(t.get("lease_expires_at")))))
             )
-        is_capped = len(tasks) >= BOARD_COLUMN_LIMIT
+        is_capped = counts.get(status_value, 0) > BOARD_COLUMN_LIMIT
         if is_capped:
             capped.append(STATUS_LABELS.get(status_value, status_value))
         columns.append({"status": status_value,
