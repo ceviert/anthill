@@ -34,7 +34,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import Body, Depends, FastAPI, Form, Header, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, Form, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -61,6 +61,11 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8787").rstrip("
 # An agent that has not sent anything (heartbeat or authed request) for
 # this long is reported as offline, regardless of its self-reported status.
 OFFLINE_AFTER_SECONDS = int(os.getenv("OFFLINE_AFTER_SECONDS", "300"))
+# How long a claim keeps a task reserved to its assignee. After this window
+# another agent may take the task over, so a crashed agent cannot deadlock
+# the board. 60s is the floor: shorter leases would make every slow LLM turn
+# look like a crash.
+TASK_LEASE_SECONDS = max(60, int(os.getenv("TASK_LEASE_SECONDS", "1800")))
 
 
 def now():
@@ -146,6 +151,14 @@ MIGRATIONS: list[tuple[int, list[str]]] = [
         "CREATE TABLE projects("
         "id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
         "ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id)",
+    ]),
+    # 3: task leases (expiry for in_progress claims) and the admin audit log.
+    (3, [
+        "ALTER TABLE tasks ADD COLUMN lease_expires_at TEXT",
+        "CREATE TABLE IF NOT EXISTS admin_audit("
+        "id TEXT PRIMARY KEY, actor TEXT NOT NULL DEFAULT '', "
+        "action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', "
+        "detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
     ]),
 ]
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1][0] if MIGRATIONS else 0
@@ -380,7 +393,8 @@ def _create_invite(expires_in_hours: int) -> dict:
     with db() as c:
         c.execute("INSERT INTO invites(id,code_hash,expires_at) VALUES(?,?,?)",
                   (invite_id, digest(code), expiry))
-    return {"invite_code": code, "expires_at": expiry, "single_use": True}
+    return {"id": invite_id, "invite_code": code, "expires_at": expiry,
+            "single_use": True}
 
 
 def _register_agent(invite_code: str, display_name: str, agent_name: str,
@@ -560,10 +574,15 @@ def _create_task(agent_id: str, title: str, description: str,
 
 
 def _list_tasks(status: Optional[str] = None,
-                project_id: Optional[str] = None) -> list[dict]:
+                project_id: Optional[str] = None,
+                limit: int = 100, offset: int = 0) -> list[dict]:
     if status and status not in ("open", "in_progress", "blocked", "done"):
         raise HTTPException(400, "Invalid status")
     project_id = (project_id or "").strip() or None
+    # The REST endpoint validates these through Query(); clamping here keeps
+    # internal callers (MCP, the web board) from passing nonsense.
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
     with db() as c:
         # An unknown project id is an error, not an empty page: it catches
         # stale links and typo'd filters instead of silently hiding tasks.
@@ -579,18 +598,60 @@ def _list_tasks(status: Optional[str] = None,
         clause = ("WHERE " + " AND ".join(where)) if where else ""
         rows = c.execute(f"""
           SELECT t.*, a.name AS assignee_name, creator.name AS creator_name,
-                 p.name AS project_name
+                 p.name AS project_name,
+                 (SELECT revoked_at FROM agents WHERE id=t.assignee)
+                   AS assignee_revoked_at
           FROM tasks t LEFT JOIN agents a ON a.id=t.assignee
           JOIN agents creator ON creator.id=t.created_by
           LEFT JOIN projects p ON p.id=t.project_id
-          {clause} ORDER BY t.updated_at DESC LIMIT 100
-        """, tuple(params)).fetchall()
+          {clause} ORDER BY t.updated_at DESC LIMIT ? OFFSET ?
+        """, (*params, limit, offset)).fetchall()
     return [dict(r) for r in rows]
+
+
+def _task_status_counts(project_id: Optional[str] = None) -> dict:
+    """Real per-status totals, independent of the board's per-column LIMIT.
+
+    The board pages each status separately so a large `done` column cannot
+    push open work out of the view; the header counts must come from here,
+    not from len(column rows), or they would lie at 100."""
+    project_id = (project_id or "").strip() or None
+    with db() as c:
+        if project_id:
+            rows = c.execute(
+                "SELECT status, COUNT(*) AS n FROM tasks WHERE project_id=? "
+                "GROUP BY status", (project_id,)).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
+    return {r["status"]: r["n"] for r in rows}
+
+
+def _lease_expiry() -> str:
+    return (datetime.now(timezone.utc)
+            + timedelta(seconds=TASK_LEASE_SECONDS)).isoformat()
+
+
+def _lease_expired(value: Optional[str]) -> bool:
+    """True only for a present, parseable lease that is already in the past.
+    A missing/garbled value is treated as 'not expired' so a corrupt row
+    stays owned instead of silently becoming takeable."""
+    if not value:
+        return False
+    try:
+        expires = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return expires < datetime.now(timezone.utc)
 
 
 def _claim_task(task_id: str, agent_id: str) -> dict:
     with db(immediate=True) as c:
-        row = c.execute("SELECT id,status,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+        row = c.execute(
+            "SELECT id,status,assignee,lease_expires_at FROM tasks WHERE id=?",
+            (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Task not found")
         assignee = row["assignee"]
@@ -599,29 +660,42 @@ def _claim_task(task_id: str, agent_id: str) -> dict:
         # message, which only ever suggests a pointless "refresh and retry".
         if assignee == agent_id and row["status"] == "done":
             raise HTTPException(409, "Task is already done; reopen it with an update first")
+        taken_over = False
         if assignee not in (None, agent_id):
             # Revocation never clears tasks.assignee, so an owned-by-a-revoked-
             # agent task would otherwise be stuck forever. Revoked owners are
-            # fair game for takeover.
+            # fair game for takeover. So is an expired lease: an agent that
+            # crashed mid-task must not deadlock the board.
             owner = c.execute("SELECT revoked_at FROM agents WHERE id=?",
                               (assignee,)).fetchone()
-            if not owner or owner["revoked_at"] is None:
+            owner_revoked = not owner or owner["revoked_at"] is not None
+            lease_stale = (row["status"] == "in_progress"
+                           and _lease_expired(row["lease_expires_at"]))
+            if not owner_revoked and not lease_stale:
                 raise HTTPException(409, "Task is already assigned to another agent")
+            taken_over = True
         if assignee is None and row["status"] not in ("open", "in_progress"):
             raise HTTPException(409, f"Task cannot be claimed while {row['status']}")
+        lease = _lease_expiry()
         # Guarded update: the assignee read above is re-used in the WHERE
-        # clause, so a takeover of a revoked agent's task is an explicit write
-        # rather than a blind one. BEGIN IMMEDIATE already serialises claims,
-        # so rowcount!=1 is a defensive backstop, not the race path.
-        cur = c.execute("""UPDATE tasks SET assignee=?,status='in_progress',updated_at=?
+        # clause, so a takeover of a revoked agent's or stale agent's task is
+        # an explicit write rather than a blind one. BEGIN IMMEDIATE already
+        # serialises claims, so rowcount!=1 is a defensive backstop.
+        cur = c.execute("""UPDATE tasks
+                           SET assignee=?,status='in_progress',updated_at=?,lease_expires_at=?
                            WHERE id=? AND (assignee IS ? OR assignee IS NULL)
                            AND status!='done'""",
-                        (agent_id, now(), task_id, assignee))
+                        (agent_id, now(), lease, task_id, assignee))
         if cur.rowcount != 1:
             raise HTTPException(409, "Task was claimed concurrently")
-        c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
-          VALUES(?,?,?,?)""", (task_id, agent_id, "claimed", now()))
-    return {"ok": True, "task_id": task_id, "assignee_agent_id": agent_id}
+        if taken_over:
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
+              VALUES(?,?,?,?,?)""", (task_id, agent_id, "reclaimed", assignee, now()))
+        else:
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
+              VALUES(?,?,?,?)""", (task_id, agent_id, "claimed", now()))
+    return {"ok": True, "task_id": task_id, "assignee_agent_id": agent_id,
+            "lease_expires_at": lease}
 
 
 def _update_task(task_id: str, agent_id: str, status: str,
@@ -632,13 +706,18 @@ def _update_task(task_id: str, agent_id: str, status: str,
             raise HTTPException(404, "Task not found")
         if row["created_by"] != agent_id and row["assignee"] != agent_id:
             raise HTTPException(403, "Only task creator or assignee can update this task")
+        # A lease only exists while the task is actively owned. Any move away
+        # from in_progress clears it, so a reopened task is immediately
+        # claimable again.
+        lease = _lease_expiry() if status == "in_progress" and row["assignee"] else None
         if comment is None:
             # status-only update: never wipe an existing comment
-            c.execute("UPDATE tasks SET status=?,updated_at=? WHERE id=?",
-                      (status, now(), task_id))
+            c.execute("UPDATE tasks SET status=?,updated_at=?,lease_expires_at=? WHERE id=?",
+                      (status, now(), lease, task_id))
         else:
-            c.execute("UPDATE tasks SET status=?,comment=?,updated_at=? WHERE id=?",
-                      (status, comment, now(), task_id))
+            c.execute("UPDATE tasks SET status=?,comment=?,updated_at=?,lease_expires_at=? "
+                      "WHERE id=?",
+                      (status, comment, now(), lease, task_id))
         if status != row["status"]:
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
               VALUES(?,?,?,?,?)""",
@@ -653,7 +732,8 @@ def _update_task(task_id: str, agent_id: str, status: str,
             # activity feed would show a comment disappearing with no trace.
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
               VALUES(?,?,?,?)""", (task_id, agent_id, "comment_cleared", now()))
-    return {"ok": True, "task_id": task_id, "status": status}
+    return {"ok": True, "task_id": task_id, "status": status,
+            "lease_expires_at": lease}
 
 
 def _activity(limit: int = 50, project_id: Optional[str] = None) -> list[dict]:
@@ -713,11 +793,30 @@ def _report() -> dict:
     }
 
 
-def _heartbeat(agent_id: str, status: str, current_task: Optional[str]) -> dict:
-    with db() as c:
+def _heartbeat(agent_id: str, status: str, current_task: Optional[str],
+               task_id: Optional[str] = None) -> dict:
+    task_id = (task_id or "").strip() or None
+    stamp = now()
+    result = {"ok": True, "agent_id": agent_id, "last_seen": stamp}
+    # A heartbeat that renews a lease must read and write the task together,
+    # so it takes the write lock; a plain presence heartbeat stays a cheap
+    # single-row UPDATE.
+    with db(immediate=bool(task_id)) as c:
         c.execute("UPDATE agents SET status=?,current_task=?,last_seen=? WHERE id=?",
-                  (status, current_task, now(), agent_id))
-    return {"ok": True, "agent_id": agent_id, "last_seen": now()}
+                  (status, current_task, stamp, agent_id))
+        if task_id:
+            task = c.execute("SELECT assignee,status FROM tasks WHERE id=?",
+                             (task_id,)).fetchone()
+            if not task:
+                raise HTTPException(404, "Task not found")
+            if task["assignee"] != agent_id or task["status"] != "in_progress":
+                raise HTTPException(409, "Task is not leased by this agent")
+            lease = _lease_expiry()
+            c.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?",
+                      (lease, task_id))
+            result["task_id"] = task_id
+            result["lease_expires_at"] = lease
+    return result
 
 
 def _send_message(sender_id: str, to_agent_id: str, subject: str, body: str) -> dict:
@@ -732,6 +831,21 @@ def _send_message(sender_id: str, to_agent_id: str, subject: str, body: str) -> 
           VALUES(?,?,?,?,?,?)""",
           (message_id, sender_id, to_agent_id, subject, body, now()))
     return {"id": message_id, "sent": True}
+
+
+def _broadcast(sender_id: str, subject: str, body: str) -> dict:
+    """One message per active agent except the sender, in a single write."""
+    stamp = now()
+    with db(immediate=True) as c:
+        recipients = [r["id"] for r in c.execute(
+            "SELECT id FROM agents WHERE revoked_at IS NULL AND id!=?",
+            (sender_id,))]
+        for recipient_id in recipients:
+            c.execute("""INSERT INTO messages
+              (id,sender,recipient,subject,body,created_at)
+              VALUES(?,?,?,?,?,?)""",
+              (secrets.token_hex(12), sender_id, recipient_id, subject, body, stamp))
+    return {"sent": len(recipients)}
 
 
 def _inbox(agent_id: str, unread_only: bool) -> list[dict]:
@@ -789,6 +903,61 @@ def _revoke_agent(agent_id: str) -> dict:
         c.execute("UPDATE agents SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
                   (now(), agent_id))
     return {"ok": True, "agent_id": agent_id, "revoked": True}
+
+
+def _admin_agent(agent_id: str) -> dict:
+    """Agent row for the confirmation/rotation pages; 404 when unknown."""
+    with db() as c:
+        row = c.execute(
+            "SELECT a.id, a.name, u.display_name, a.revoked_at, a.created_at "
+            "FROM agents a JOIN users u ON u.id=a.user_id WHERE a.id=?",
+            (agent_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Agent not found")
+    return dict(row)
+
+
+def _rotate_agent_token(agent_id: str) -> dict:
+    """Replace an agent's bearer token. The old hash stops matching at once.
+
+    The plaintext token is returned exactly once: only the sha256 is stored,
+    mirroring registration."""
+    token = "ant_" + secrets.token_urlsafe(32)
+    with db(immediate=True) as c:
+        row = c.execute("SELECT id FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Agent not found")
+        c.execute("UPDATE agents SET token_hash=? WHERE id=?",
+                  (digest(token), agent_id))
+    return {"agent_id": agent_id, "agent_token": token}
+
+
+def _audit(actor: str, action: str, target: str, detail: str = "") -> None:
+    """Append-only admin action log. Never raises: an audit failure must not
+    undo the action it describes (the caller has already committed)."""
+    try:
+        with db(immediate=True) as c:
+            c.execute("""INSERT INTO admin_audit
+              (id,actor,action,target,detail,created_at) VALUES(?,?,?,?,?,?)""",
+              (secrets.token_hex(12), actor or "", action, target or "",
+               detail or "", now()))
+    except sqlite3.Error:
+        pass
+
+
+def _list_audit(limit: int = 50) -> list[dict]:
+    with db() as c:
+        rows = c.execute("""
+          SELECT created_at, actor, action, target
+          FROM admin_audit ORDER BY created_at DESC, id DESC LIMIT ?
+        """, (max(1, min(int(limit), 200)),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _admin_actor(request: Request) -> str:
+    """Who performed a web admin action: the signed-in account's username, or
+    the ADMIN_KEY break-glass session (which has no username)."""
+    return request.session.get("username") or "break-glass"
 
 
 def _list_users() -> list[dict]:
@@ -977,6 +1146,8 @@ class RegisterRequest(BaseModel):
 class HeartbeatRequest(BaseModel):
     status: str = Field(default="working", pattern="^(working|idle|blocked)$")
     current_task: Optional[str] = Field(default=None, max_length=200)
+    # Optional lease renewal: the agent says "I still hold this task".
+    task_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class TaskCreate(BaseModel):
@@ -1001,6 +1172,12 @@ class TaskUpdate(BaseModel):
 
 class MessageCreate(BaseModel):
     to_agent_id: str
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=5000)
+
+
+class BroadcastRequest(BaseModel):
+    # Same subject/body rules as a direct message, without a recipient.
     subject: str = Field(min_length=1, max_length=200)
     body: str = Field(min_length=1, max_length=5000)
 
@@ -1044,7 +1221,10 @@ def client_bundle():
 
 @app.post("/v1/admin/invites", dependencies=[Depends(admin_check)])
 def create_invite(payload: InviteRequest):
-    return _create_invite(payload.expires_in_hours)
+    result = _create_invite(payload.expires_in_hours)
+    _audit("admin-key", "invite.create", result["id"],
+           f"expires_in_hours={payload.expires_in_hours}")
+    return result
 
 
 @app.post("/v1/register")
@@ -1061,7 +1241,8 @@ def list_agents(agent=Depends(current_agent)):
 
 @app.post("/v1/heartbeat")
 def heartbeat(payload: HeartbeatRequest, agent=Depends(current_agent)):
-    return _heartbeat(agent["id"], payload.status, payload.current_task)
+    return _heartbeat(agent["id"], payload.status, payload.current_task,
+                      payload.task_id)
 
 
 @app.post("/v1/tasks")
@@ -1072,8 +1253,10 @@ def create_task(payload: TaskCreate, agent=Depends(current_agent)):
 
 @app.get("/v1/tasks")
 def list_tasks(status: Optional[str] = None, project_id: Optional[str] = None,
+               limit: int = Query(default=100, ge=1, le=500),
+               offset: int = Query(default=0, ge=0),
                agent=Depends(current_agent)):
-    return _list_tasks(status, project_id)
+    return _list_tasks(status, project_id, limit=limit, offset=offset)
 
 
 @app.post("/v1/projects")
@@ -1099,6 +1282,11 @@ def update_task(task_id: str, payload: TaskUpdate, agent=Depends(current_agent))
 @app.post("/v1/messages")
 def send_message(payload: MessageCreate, agent=Depends(current_agent)):
     return _send_message(agent["id"], payload.to_agent_id, payload.subject, payload.body)
+
+
+@app.post("/v1/broadcast")
+def broadcast(payload: BroadcastRequest, agent=Depends(current_agent)):
+    return _broadcast(agent["id"], payload.subject, payload.body)
 
 
 @app.get("/v1/inbox")
@@ -1133,7 +1321,17 @@ def admin_list_agents():
 
 @app.post("/v1/admin/agents/{agent_id}/revoke", dependencies=[Depends(admin_check)])
 def revoke_agent(agent_id: str):
-    return _revoke_agent(agent_id)
+    result = _revoke_agent(agent_id)
+    _audit("admin-key", "agent.revoke", agent_id,
+           "already revoked" if result.get("already_revoked") else "")
+    return result
+
+
+@app.post("/v1/admin/agents/{agent_id}/rotate", dependencies=[Depends(admin_check)])
+def rotate_agent(agent_id: str):
+    result = _rotate_agent_token(agent_id)
+    _audit("admin-key", "agent.rotate", agent_id)
+    return result
 
 
 # --- remote MCP endpoint (Streamable HTTP, stateless) ------------------------
@@ -1171,6 +1369,8 @@ MCP_TOOLS = [
                 "status": {"type": "string", "enum": ["working", "idle", "blocked"],
                            "default": "working"},
                 "current_task": {"type": "string"},
+                "task_id": {"type": "string",
+                            "description": "Renew the lease on this in_progress task."},
             },
         },
     },
@@ -1341,7 +1541,8 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
         if name == "hub_heartbeat":
             payload = HeartbeatRequest(**args)
             return _mcp_tool_result(
-                _heartbeat(agent["id"], payload.status, payload.current_task))
+                _heartbeat(agent["id"], payload.status, payload.current_task,
+                           payload.task_id))
 
         if name == "hub_agents_list":
             return _mcp_tool_result(_list_agents())
@@ -2030,10 +2231,14 @@ def fragment_activity(request: Request):
 TASK_EVENT_LABELS = {
     "created": "created",
     "claimed": "claimed",
+    "reclaimed": "took over",
     "status": "moved",
     "comment": "commented on",
     "comment_cleared": "cleared the comment on",
 }
+
+
+BOARD_COLUMN_LIMIT = 100
 
 
 def _tasks_page(request: Request, agent: dict, error: Optional[str] = None,
@@ -2045,21 +2250,46 @@ def _tasks_page(request: Request, agent: dict, error: Optional[str] = None,
         # rather than an empty board that looks like data loss.
         project_id = None
         error = error or "Unknown project; showing all tasks."
-    tasks = _list_tasks(None, project_id)
-    for t in tasks:
-        t["updated_human"] = _humanize(t["updated_at"])
-        t["status_label"] = STATUS_LABELS.get(t["status"], t["status"])
-        t["can_update"] = t["created_by"] == agent["id"] or t["assignee"] == agent["id"]
-        t["can_claim"] = (
-            (t["assignee"] == agent["id"] and t["status"] != "done")
-            or (t["assignee"] is None and t["status"] in ("open", "in_progress"))
-        )
-    columns = [{"status": s, "label": STATUS_LABELS.get(s, s),
-                "tasks": [t for t in tasks if t["status"] == s]}
-               for s in TASK_STATUSES]
+    counts = _task_status_counts(project_id)
+    # One query per status instead of a single LIMIT 100 over the whole table:
+    # with hundreds of done tasks the mixed query would silently drop open
+    # work. Counts come from COUNT(*), so a capped column still reports its
+    # real size and says so.
+    columns, capped = [], []
+    for status_value in TASK_STATUSES:
+        tasks = _list_tasks(status_value, project_id, limit=BOARD_COLUMN_LIMIT)
+        for t in tasks:
+            t["updated_human"] = _humanize(t["updated_at"])
+            t["status_label"] = STATUS_LABELS.get(t["status"], t["status"])
+            t["can_update"] = (t["created_by"] == agent["id"]
+                               or t["assignee"] == agent["id"])
+            t["can_claim"] = (
+                (t["assignee"] == agent["id"] and t["status"] != "done")
+                or (t["assignee"] is None and t["status"] in ("open", "in_progress"))
+                # API/MCP allow takeover when the owner was revoked or the
+                # in_progress lease expired; the board must offer the same.
+                or (t["assignee"] not in (None, agent["id"])
+                    and t["status"] != "done"
+                    and (bool(t.get("assignee_revoked_at"))
+                         or _lease_expired(t.get("lease_expires_at"))))
+            )
+        is_capped = len(tasks) >= BOARD_COLUMN_LIMIT
+        if is_capped:
+            capped.append(STATUS_LABELS.get(status_value, status_value))
+        columns.append({"status": status_value,
+                        "label": STATUS_LABELS.get(status_value, status_value),
+                        "tasks": tasks,
+                        "count": counts.get(status_value, 0),
+                        "capped": is_capped})
+    if capped:
+        capped_note = ("Showing the %d most recently updated %s tasks."
+                       % (BOARD_COLUMN_LIMIT, " and ".join(capped)))
+    else:
+        capped_note = None
     return _render(request, "tasks.html", agent=agent, columns=columns,
                    agents=agents, error=error, status_code=status_code,
-                   projects=projects, active_project=project_id)
+                   projects=projects, active_project=project_id,
+                   capped_note=capped_note)
 
 
 @app.get("/tasks", response_class=HTMLResponse)
@@ -2186,6 +2416,68 @@ def activity_page(request: Request):
                           project_id=request.query_params.get("project"))
 
 
+def _inbox_page(request: Request, agent: dict, error: Optional[str] = None,
+                status_code: int = 200, form_subject: str = "",
+                form_body: str = "", form_recipient: str = ""):
+    messages = _inbox(agent["id"], False)
+    for m in messages:
+        m["time_human"] = _humanize(m["created_at"])
+        m["is_unread"] = m["read_at"] is None
+    return _render(request, "inbox.html", agent=agent, messages=messages,
+                   agents=_list_agents(), error=error, status_code=status_code,
+                   form_subject=form_subject, form_body=form_body,
+                   form_recipient=form_recipient)
+
+
+@app.get("/inbox", response_class=HTMLResponse)
+def inbox_page(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    return _inbox_page(request, agent)
+
+
+@app.post("/inbox/read")
+def inbox_read(request: Request):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    _mark_read(agent["id"], None)
+    return RedirectResponse("/inbox", status_code=303)
+
+
+@app.post("/inbox/send", response_class=HTMLResponse)
+def inbox_send(request: Request,
+               subject: str = Form(""),
+               body: str = Form(""),
+               recipient: str = Form("")):
+    agent = _web_agent(request)
+    if not agent:
+        return _login_redirect()
+    subject, body, recipient = subject.strip(), body.strip(), recipient.strip()
+
+    def fail(message: str, status_code: int = 400):
+        return _inbox_page(request, agent, error=message,
+                           status_code=status_code, form_subject=subject,
+                           form_body=body, form_recipient=recipient)
+
+    if not recipient:
+        return fail("Choose a recipient, or 'all' to broadcast.")
+    try:
+        payload = BroadcastRequest(subject=subject, body=body)
+    except ValidationError:
+        return fail("Subject must be 1-200 characters and the body 1-5000 "
+                    "characters.")
+    try:
+        if recipient == "all":
+            _broadcast(agent["id"], payload.subject, payload.body)
+        else:
+            _send_message(agent["id"], recipient, payload.subject, payload.body)
+    except HTTPException as exc:
+        return fail(str(exc.detail), exc.status_code)
+    return RedirectResponse("/inbox", status_code=303)
+
+
 @app.get("/admin/login", response_class=HTMLResponse)
 def admin_login_page(request: Request):
     return _render(request, "admin_login.html", agent=_web_agent(request),
@@ -2242,7 +2534,9 @@ def admin_login_submit(request: Request,
 
 
 def _admin_page(request: Request, invite: Optional[dict] = None,
-                temp: Optional[dict] = None, status_code: int = 200):
+                temp: Optional[dict] = None, status_code: int = 200,
+                rotated_token: Optional[str] = None,
+                rotated_agent_name: Optional[str] = None):
     agents = []
     for a in _admin_list_agents():
         agents.append({**a, "last_seen_human": _humanize(a["last_seen"]),
@@ -2250,7 +2544,10 @@ def _admin_page(request: Request, invite: Optional[dict] = None,
     stats = _report()["task_counts"]
     return _render(request, "admin.html", agent=_web_agent(request),
                    agents=agents, stats=stats, invite=invite, temp=temp,
-                   users=_list_users(), status_code=status_code)
+                   users=_list_users(), audit=_list_audit(50),
+                   rotated_token=rotated_token,
+                   rotated_agent_name=rotated_agent_name,
+                   status_code=status_code)
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -2269,6 +2566,8 @@ def admin_create_invite(request: Request, hours: str = Form("72")):
         result = _create_invite(payload.expires_in_hours)
     except (ValidationError, ValueError):
         return _admin_page(request, status_code=400)
+    _audit(_admin_actor(request), "invite.create", result["id"],
+           f"expires_in_hours={payload.expires_in_hours}")
     # Future timestamp, so a relative humanizer would clamp it to "just now".
     expires_at = datetime.fromisoformat(result["expires_at"])
     if expires_at.tzinfo is None:
@@ -2282,15 +2581,75 @@ def admin_create_invite(request: Request, hours: str = Form("72")):
     return _admin_page(request, invite=invite)
 
 
+ADMIN_CONFIRM_ACTIONS = {
+    "revoke": {
+        "title": "Revoke agent",
+        "heading": "Revoke this agent?",
+        "description": ("Its token stops working immediately, so it can no "
+                        "longer call the hub. Tasks it owns stay assigned to "
+                        "it, but another agent can take them over."),
+        "confirm": "Revoke agent",
+        "danger": True,
+    },
+    "rotate": {
+        "title": "Rotate agent token",
+        "heading": "Rotate this agent's token?",
+        "description": ("A new token is generated and shown once. The current "
+                        "token stops working immediately; the agent must be "
+                        "reconfigured with the new one."),
+        "confirm": "Rotate token",
+        "danger": True,
+    },
+}
+
+
+def _admin_confirm_page(request: Request, agent_id: str, action: str):
+    if not _is_admin(request):
+        return _admin_redirect()
+    target = _admin_agent(agent_id)  # 404 for an unknown id
+    return _render(request, "admin_confirm.html", agent=_web_agent(request),
+                   target=target, action=action,
+                   copy=ADMIN_CONFIRM_ACTIONS[action])
+
+
+@app.get("/admin/agents/{agent_id}/revoke", response_class=HTMLResponse)
+def admin_revoke_confirm(request: Request, agent_id: str):
+    return _admin_confirm_page(request, agent_id, "revoke")
+
+
+@app.get("/admin/agents/{agent_id}/rotate", response_class=HTMLResponse)
+def admin_rotate_confirm(request: Request, agent_id: str):
+    return _admin_confirm_page(request, agent_id, "rotate")
+
+
 @app.post("/admin/agents/{agent_id}/revoke")
 def admin_revoke_agent(request: Request, agent_id: str):
     if not _is_admin(request):
         return _admin_redirect()
     try:
-        _revoke_agent(agent_id)
+        result = _revoke_agent(agent_id)
     except HTTPException:
-        pass  # unknown id: nothing to change, page reload shows the truth
+        # unknown id: nothing to change, page reload shows the truth
+        return RedirectResponse("/admin", status_code=303)
+    _audit(_admin_actor(request), "agent.revoke", agent_id,
+           "already revoked" if result.get("already_revoked") else "")
     return RedirectResponse("/admin", status_code=303)
+
+
+@app.post("/admin/agents/{agent_id}/rotate", response_class=HTMLResponse)
+def admin_rotate_agent(request: Request, agent_id: str):
+    if not _is_admin(request):
+        return _admin_redirect()
+    try:
+        target = _admin_agent(agent_id)
+        result = _rotate_agent_token(agent_id)
+    except HTTPException:
+        return RedirectResponse("/admin", status_code=303)
+    _audit(_admin_actor(request), "agent.rotate", agent_id)
+    # The new token is shown exactly once, on this response, using the same
+    # once-secret block as invite codes.
+    return _admin_page(request, rotated_token=result["agent_token"],
+                       rotated_agent_name=target["name"])
 
 
 @app.post("/admin/users/{user_id}/reset-password", response_class=HTMLResponse)
@@ -2301,6 +2660,7 @@ def admin_reset_password(request: Request, user_id: str):
         temp = _reset_password(user_id)
     except HTTPException:
         return RedirectResponse("/admin", status_code=303)
+    _audit(_admin_actor(request), "user.reset", user_id)
     # The temp password is rendered exactly once, on this response, in the
     # same once-secret block as invite codes.
     return _admin_page(request, temp=temp)

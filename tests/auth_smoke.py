@@ -97,6 +97,21 @@ def fetch_json(op, method, path, payload, headers=None):
         return exc.code, {}
 
 
+def api_get(path, token):
+    """Raw JSON GET with a bearer token; keeps HTTP error statuses so a 401
+    assertion stays simple, and returns (0, {}) when the hub is unreachable."""
+    req = urllib.request.Request(BASE + path, method="GET")
+    req.add_header("User-Agent", "anthill-auth-smoke/1.0")
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    except urllib.error.URLError:
+        return 0, {}
+
+
 def admin_db(sql):
     """One-shot sqlite statement on the hub database. Inside the container
     (default) or locally when ANTHILL_DOCKER is empty. SQL goes in as argv,
@@ -461,6 +476,27 @@ else:
           status in (302, 303) and status_landing == 200
           and status2 == 200 and "Users" in body,
           f"login={status} landing={status_landing} panel={status2}")
+
+# 13. Token rotation. The old bearer dies immediately, the replacement works,
+# and the person's password session survives: the session is bound to the user,
+# not to the agent token. Uses agent A, whose token is no longer needed.
+if not ADMIN_KEY or not agent_id_a:
+    check("27 token rotation kills the old bearer and spares the session", False,
+          "ADMIN_KEY is not set" if not ADMIN_KEY else "agent A id not resolved")
+else:
+    status, rot = fetch_json(opener(), "POST",
+                             f"/v1/admin/agents/{agent_id_a}/rotate", {},
+                             headers={"X-Admin-Key": ADMIN_KEY})
+    new_token = rot.get("agent_token", "") if isinstance(rot, dict) else ""
+    old_bearer, _ = api_get("/v1/agents", token_a)
+    new_bearer, _ = api_get("/v1/agents", new_token)
+    status_dash, _, _, _ = fetch(op_a, "GET", "/dashboard")
+    check("27 token rotation kills the old bearer and spares the session",
+          status == 200 and new_token.startswith("ant_")
+          and new_token != token_a and old_bearer == 401 and new_bearer == 200
+          and status_dash == 200,
+          f"rotate={status} old={old_bearer} new={new_bearer} "
+          f"dashboard={status_dash}")
 
 
 failed = [n for n, ok, _ in results if not ok]

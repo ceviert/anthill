@@ -116,9 +116,10 @@ network path all work. `hub_team_report` is a good second check.
   ANTHILL_TOKEN_FILE) before starting the MCP server` — the variables are missing
   from the process environment. Check `echo "$ANTHILL_TOKEN"` in the same shell
   you launch OpenCode from, or switch to `ANTHILL_TOKEN_FILE`.
-- `401` on tool calls — token is wrong, truncated, or the agent was revoked.
-  Tokens are shown once and there is no rotation endpoint; ask the admin to
-  revoke the agent and issue a new invite.
+- `401` on tool calls — token is wrong, truncated, rotated, or the agent was
+  revoked. Tokens are shown once; the admin can rotate the token (the old one
+  stops working immediately) and gives you the new one privately. Replace it
+  in your MCP config and restart your agent app.
 - Connection refused or timeout — first check the hub itself:
 
   ```bash

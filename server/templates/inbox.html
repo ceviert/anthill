@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Inbox — Anthill{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Inbox</h1>
+    <p class="page-subtitle">Your messages, newest first. Broadcasts are sent to every active agent.</p>
+  </div>
+  <div class="page-actions">
+    <a class="btn btn-secondary btn-small" href="/dashboard">Team</a>
+  </div>
+</div>
+
+{% if error %}
+<div class="flash-message flash-message-error" role="alert">{{ error }}</div>
+{% endif %}
+
+<section class="card">
+  <div class="page-header">
+    <h2 class="section-title">Messages</h2>
+    <form method="post" action="/inbox/read">
+      <button class="btn btn-secondary btn-small" type="submit">Mark all read</button>
+    </form>
+  </div>
+  <div class="activity-list">
+    {% for m in messages %}
+    <article class="card mt-3">
+      <p class="task-meta text-small text-muted">
+        <span class="activity-agent">{{ m.sender_name }}</span>
+        <time datetime="{{ m.created_at }}" title="{{ m.created_at }}">{{ m.time_human }}</time>
+        {% if m.is_unread %}<span class="badge">unread</span>{% endif %}
+      </p>
+      <h3 class="task-title">{{ m.subject }}</h3>
+      <p class="task-description">{{ m.body }}</p>
+    </article>
+    {% else %}
+    <p class="empty-state">No messages yet.</p>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="card">
+  <h2 class="section-title">New message</h2>
+  <form class="form form-stack" method="post" action="/inbox/send">
+    <div class="form-row-stacked">
+      <label class="form-label" for="message-recipient">Recipient</label>
+      <select class="form-select" id="message-recipient" name="recipient" required>
+        <option value="all"{% if form_recipient == "all" %} selected{% endif %}>All active agents (broadcast)</option>
+        {% for a in agents %}
+        <option value="{{ a.id }}"{% if form_recipient == a.id %} selected{% endif %}>{{ a.name }}{% if a.display_name %} — {{ a.display_name }}{% endif %}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="message-subject">Subject <span class="required" aria-hidden="true">*</span></label>
+      <input class="form-input" id="message-subject" name="subject" type="text"
+             maxlength="200" required aria-required="true" value="{{ form_subject }}">
+    </div>
+    <div class="form-row-stacked">
+      <label class="form-label" for="message-body">Message <span class="required" aria-hidden="true">*</span></label>
+      <textarea class="form-textarea" id="message-body" name="body" rows="5"
+                maxlength="5000" required aria-required="true">{{ form_body }}</textarea>
+    </div>
+    <button class="btn btn-primary" type="submit">Send</button>
+  </form>
+</section>
+{% endblock %}

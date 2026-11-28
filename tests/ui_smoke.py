@@ -123,6 +123,41 @@ def admin_json(method, path):
         return 0, {}
 
 
+def api_get(path, token):
+    """Raw JSON GET with a bearer token. Keeps HTTP error statuses (401
+    assertions) and returns (0, {}) when the hub is unreachable."""
+    r = urllib.request.Request(BASE + path, method="GET")
+    # Cloudflare BIC bans the exact Python-urllib UA (error 1010): identify.
+    r.add_header("User-Agent", "anthill-ui-smoke/1.0")
+    r.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    except urllib.error.URLError:
+        return 0, {}
+
+
+def nav_link(html, href):
+    """True when the page renders a nav link to `href`. Attribute order is not
+    assumed (href may come before class), only that both are on one <a> tag."""
+    for tag in re.findall(r"<a\b[^>]*>", html):
+        if f'href="{href}"' in tag and "nav-link" in tag:
+            return True
+    return False
+
+
+def article_with(html, needle):
+    """The first <article> block containing `needle`, or "" when absent. The
+    inbox renders read and unread messages in the same list, so the assertions
+    look at the message's own card (the unread badge lives inside it)."""
+    for block in re.findall(r"<article\b.*?</article>", html, re.S):
+        if needle in block:
+            return block
+    return ""
+
+
 def chip_links(html):
     """Every `<a class="chip">` on a page, as (href, text) pairs.
 
@@ -371,6 +406,88 @@ status, _, _, headers = fetch(opener(follow=False), "GET", "/admin")
 check("12 admin panel redirects without admin session",
       status in (302, 303, 307) and headers.get("Location", "").endswith("/admin/login"),
       f"status={status} location={headers.get('Location')}")
+
+# 13a-13c. Web inbox. The page renders every received message, read or not,
+# with an "unread" badge on the unread ones, so mark-all-read is asserted on
+# that badge instead of on the subject disappearing from the page.
+roster_code, roster = api_get("/v1/agents", token)
+smoke_id = ""
+if isinstance(roster, list):
+    smoke_id = next((a.get("id", "") for a in roster if a.get("name") == AGENT_NAME), "")
+
+status, inbox_body, _, _ = fetch(agent_op, "GET", "/inbox")
+has_nav = nav_link(inbox_body, "/inbox")
+has_compose = 'name="recipient"' in inbox_body and 'name="subject"' in inbox_body
+check("13a inbox page renders with nav link and compose form",
+      status == 200 and has_nav and has_compose,
+      f"status={status} nav={has_nav} compose={has_compose}")
+
+inbox_subject = "ui smoke inbox " + os.urandom(4).hex()
+if not smoke_id:
+    check("13b web inbox sends a message to the selected agent", False,
+          f"agent id not resolved (roster={roster_code})")
+    check("13c mark-all-read clears the unread badge", False,
+          "agent id not resolved")
+else:
+    status_send, _, _, send_headers = fetch(
+        agent_op, "POST", "/inbox/send",
+        {"recipient": smoke_id, "subject": inbox_subject,
+         "body": "self-addressed from the ui smoke suite"})
+    send_location = send_headers.get("Location", "")
+    status_after, after_body, _, _ = fetch(agent_op, "GET", "/inbox")
+    card = article_with(after_body, inbox_subject)
+    check("13b web inbox sends a message to the selected agent",
+          status_send in (302, 303) and send_location.endswith("/inbox")
+          and status_after == 200 and bool(card) and "unread" in card,
+          f"post={status_send} location={send_location!r} "
+          f"card={bool(card)} unread={'unread' in card}")
+
+    status_read, _, _, read_headers = fetch(agent_op, "POST", "/inbox/read", {})
+    status_read_page, read_body, _, _ = fetch(agent_op, "GET", "/inbox")
+    read_card = article_with(read_body, inbox_subject)
+    check("13c mark-all-read clears the unread badge",
+          status_read in (302, 303) and status_read_page == 200
+          and (not read_card or "unread" not in read_card),
+          f"read={status_read} location={read_headers.get('Location')!r} "
+          f"card={bool(read_card)} unread={'unread' in read_card}")
+
+# 14a-14d. Admin confirmation pages, rotation and the audit trail. The suite's
+# own agent is rotated, never revoked: rotation keeps the agent id, so the exit
+# cleanup still finds and revokes it by name.
+if not ADMIN_KEY or not smoke_id:
+    for label in ("14a", "14b", "14c", "14d"):
+        check(f"{label} (skipped: no admin access)", False,
+              "ADMIN_KEY is not set" if not ADMIN_KEY else "agent id not resolved")
+else:
+    status_revoke, revoke_page, _, _ = fetch(
+        admin_op, "GET", f"/admin/agents/{smoke_id}/revoke")
+    check("14a revoke confirmation page names the agent (not submitted)",
+          status_revoke == 200 and AGENT_NAME in revoke_page,
+          f"status={status_revoke} named={AGENT_NAME in revoke_page}")
+
+    status_rotate_page, rotate_confirm, _, _ = fetch(
+        admin_op, "GET", f"/admin/agents/{smoke_id}/rotate")
+    check("14b rotate confirmation page renders",
+          status_rotate_page == 200 and AGENT_NAME in rotate_confirm,
+          f"status={status_rotate_page} named={AGENT_NAME in rotate_confirm}")
+
+    status_rotate, rotate_page, _, _ = fetch(
+        admin_op, "POST", f"/admin/agents/{smoke_id}/rotate", {})
+    token_match = (re.search(r'id="rotated-token">([^<]+)<', rotate_page)
+                   or re.search(r">(ant_[A-Za-z0-9_\-]{20,})<", rotate_page))
+    new_token = token_match.group(1).strip() if token_match else ""
+    old_bearer, _ = api_get("/v1/agents", token)
+    new_bearer, _ = api_get("/v1/agents", new_token)
+    check("14c rotate shows a new token once; old 401, new 200",
+          status_rotate == 200 and new_token.startswith("ant_")
+          and new_token != token and old_bearer == 401 and new_bearer == 200,
+          f"rotate={status_rotate} new={'yes' if new_token else 'no'} "
+          f"old={old_bearer} new_bearer={new_bearer}")
+
+    status_panel, panel, _, _ = fetch(admin_op, "GET", "/admin")
+    check("14d admin panel shows the agent.rotate audit row",
+          status_panel == 200 and "agent.rotate" in panel,
+          f"status={status_panel} audit_row={'agent.rotate' in panel}")
 
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")

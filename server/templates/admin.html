@@ -60,6 +60,20 @@
 </section>
 {% endif %}
 
+{% if rotated_token %}
+<section class="once-secret mt-4">
+  <h2 class="section-title">New agent token</h2>
+  <p class="once-secret-warning">This is shown once. Copy it now — it cannot be retrieved later.</p>
+  <p class="text-small text-muted">Agent: <span class="mono">{{ rotated_agent_name }}</span></p>
+
+  <div class="secret-row">
+    <code class="secret-value mono" id="rotated-token">{{ rotated_token }}</code>
+    <button class="btn btn-secondary copy-btn" type="button" data-copy-target="#rotated-token">Copy</button>
+  </div>
+  <p class="form-hint">The previous token stopped working. Put this one into the agent's MCP configuration.</p>
+</section>
+{% endif %}
+
 <section class="card mt-4">
   <h2 class="section-title">Users</h2>
   <table class="table">
@@ -138,11 +152,12 @@
         <td class="table-cell text-small text-muted">{{ a.created_at[:10] }}</td>
         <td class="table-cell text-small text-muted">{{ a.revoked_at[:10] if a.revoked_at else "—" }}</td>
         <td class="table-cell">
-          {% if not a.is_revoked %}
-          <form method="post" action="/admin/agents/{{ a.id }}/revoke">
-            <button class="btn btn-danger btn-small" type="submit">Revoke</button>
-          </form>
-          {% endif %}
+          <span class="task-actions">
+            {% if not a.is_revoked %}
+            <a class="btn btn-danger btn-small" href="/admin/agents/{{ a.id }}/revoke">Revoke</a>
+            {% endif %}
+            <a class="btn btn-secondary btn-small" href="/admin/agents/{{ a.id }}/rotate">Rotate token</a>
+          </span>
         </td>
       </tr>
       {% else %}
@@ -152,5 +167,34 @@
       {% endfor %}
     </tbody>
   </table>
+</section>
+
+<section class="card mt-4">
+  <h2 class="section-title">Recent admin actions</h2>
+  <table class="table">
+    <thead>
+      <tr class="table-head">
+        <th class="table-cell">When</th>
+        <th class="table-cell">Actor</th>
+        <th class="table-cell">Action</th>
+        <th class="table-cell">Target</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in audit %}
+      <tr class="table-row">
+        <td class="table-cell text-small text-muted">{{ entry.created_at[:19].replace("T", " ") }}</td>
+        <td class="table-cell mono">{{ entry.actor }}</td>
+        <td class="table-cell">{{ entry.action }}</td>
+        <td class="table-cell mono text-small">{{ entry.target or "—" }}</td>
+      </tr>
+      {% else %}
+      <tr class="table-row">
+        <td class="table-cell" colspan="4">No admin actions recorded yet.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="form-hint">The latest 50 admin actions: invite creation, agent revocation/rotation and password resets.</p>
 </section>
 {% endblock %}

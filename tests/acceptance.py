@@ -114,6 +114,30 @@ def admin_db(sql):
     return p.returncode == 0
 
 
+def admin_db_value(sql):
+    """Scalar result of one SELECT inside the container's volume. Returns None
+    when the query fails (missing table or column), so the caller reports a
+    clean check failure instead of crashing the suite."""
+    try:
+        p = subprocess.run(
+            DOCKER + ["exec", CONTAINER, "python", "-c",
+                      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                      "print(c.execute(sys.argv[2]).fetchone()[0])",
+                      DB_PATH, sql],
+            capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        print("admin_db_value: docker exec timed out after 120s")
+        return None
+    if p.returncode != 0:
+        print("admin_db_value failed:", p.stderr.decode(errors="replace")[:300])
+        return None
+    try:
+        return int(p.stdout.decode().strip())
+    except ValueError:
+        return None
+
+
 PURGE_SCRIPT = """\
 import json, sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
@@ -357,6 +381,113 @@ row = (next((t for t in tl if t.get("id") == t2_id), None)
 check("18 status-only patch keeps comment",
       bool(t2_id) and row is not None and row.get("comment") == "keep me",
       f"create={code} row={row}")
+
+# 18b-18g. Phase 4: task leases, pagination, broadcast, token rotation and the
+# admin audit log. The agents registered above are reused (no extra
+# invitations) and every task created here is purged with its creator on exit.
+# charlie was revoked in check 8, before this block, so bravo is the only suite
+# agent besides er guaranteed active for the broadcast count.
+lease_code, lease_task = req("POST", "/v1/tasks", token=tokens["er"],
+                             body={"title": "acceptance: lease reclaim",
+                                   "description": ""})
+lease_id = lease_task.get("id", "") if isinstance(lease_task, dict) else ""
+lease_claim, lease_row, lease_expired_write, lease_reclaim = 0, None, False, 0
+reclaimed = {}
+if lease_id:
+    lease_claim, _ = req("POST", f"/v1/tasks/{lease_id}/claim", token=tokens["bravo"])
+    _, lease_rows = req("GET", "/v1/tasks", token=tokens["er"])
+    lease_row = (next((t for t in lease_rows if t.get("id") == lease_id), None)
+                 if isinstance(lease_rows, list) else None)
+    # Test hook: a lease in the past is what a crashed agent looks like. The
+    # id is server-generated hex, so the literal is safe to inline.
+    lease_expired_write = admin_db(
+        "UPDATE tasks SET lease_expires_at='2000-01-01T00:00:00+00:00' "
+        f"WHERE id='{lease_id}'")
+    lease_reclaim, reclaimed = req("POST", f"/v1/tasks/{lease_id}/claim",
+                                   token=tokens["er"])
+check("18b expired lease frees the task for another agent",
+      bool(lease_id) and lease_claim == 200
+      and lease_row is not None and lease_row.get("lease_expires_at") is not None
+      and lease_expired_write and lease_reclaim == 200
+      and isinstance(reclaimed, dict)
+      and reclaimed.get("assignee_agent_id") == agents["er"],
+      f"create={lease_code} claim={lease_claim} leased={lease_row} "
+      f"expired_write={lease_expired_write} reclaim={lease_reclaim}")
+
+# 18c. A heartbeat naming a task renews its lease only for the assignee; the
+# same call from a non-owner is refused (it must not extend someone else's
+# reservation).
+hb_owner, hb_lease, hb_other = 0, None, 0
+if lease_id:
+    hb_owner, hb = req("POST", "/v1/heartbeat", token=tokens["er"],
+                       body={"status": "working", "current_task": "lease renewal",
+                             "task_id": lease_id})
+    hb_lease = hb.get("lease_expires_at") if isinstance(hb, dict) else None
+    hb_other, _ = req("POST", "/v1/heartbeat", token=tokens["bravo"],
+                      body={"status": "working", "task_id": lease_id})
+check("18c heartbeat renews the lease; non-owner -> 409",
+      bool(lease_id) and hb_owner == 200 and hb_lease is not None
+      and hb_other == 409,
+      f"owner={hb_owner} lease={hb_lease!r} non_owner={hb_other}")
+
+# 18d. limit/offset page through the newest-first list; limit=0 is out of
+# contract (422 from the query validation), not a quiet "no rows".
+page_tasks = []
+for i in range(3):
+    _, page_task = req("POST", "/v1/tasks", token=tokens["er"],
+                       body={"title": f"acceptance: page {i}", "description": ""})
+    page_tasks.append(page_task.get("id", "") if isinstance(page_task, dict) else "")
+page_created = {tid for tid in page_tasks if tid}
+code_page1, page1 = req("GET", "/v1/tasks?limit=1", token=tokens["er"])
+code_page2, page2 = req("GET", "/v1/tasks?limit=1&offset=1", token=tokens["er"])
+code_page0, _ = req("GET", "/v1/tasks?limit=0", token=tokens["er"])
+page1_ids = [t.get("id") for t in page1] if isinstance(page1, list) else []
+page2_ids = [t.get("id") for t in page2] if isinstance(page2, list) else []
+check("18d limit/offset paginate the list; limit=0 -> 422",
+      len(page_created) == 3 and code_page1 == 200 and len(page1_ids) == 1
+      and code_page2 == 200 and len(page2_ids) == 1
+      and page1_ids[0] != page2_ids[0] and code_page0 == 422,
+      f"created={sorted(page_created)} page1={page1_ids} page2={page2_ids} "
+      f"limit0={code_page0}")
+
+# 18e. Broadcast fans out to active agents other than the sender. Only bravo
+# is a guaranteed recipient here (charlie is revoked), so sent >= 1 plus
+# delivery is the assertion; a shared hub with live agents sends more.
+broadcast_subject = "acceptance broadcast"
+code_bc, bc = req("POST", "/v1/broadcast", token=tokens["er"],
+                  body={"subject": broadcast_subject,
+                        "body": "fan-out from the acceptance suite"})
+bc_sent = bc.get("sent") if isinstance(bc, dict) else None
+code_binbox, b_inbox = req("GET", "/v1/inbox", token=tokens["bravo"])
+bc_delivered = (any(m.get("subject") == broadcast_subject for m in b_inbox)
+                if isinstance(b_inbox, list) else False)
+check("18e broadcast reaches the other active agents",
+      code_bc == 200 and isinstance(bc_sent, int) and bc_sent >= 1
+      and code_binbox == 200 and bc_delivered,
+      f"code={code_bc} sent={bc_sent} bravo={bc_delivered}")
+
+# 18f. Admin rotation: the replacement token is returned once and works, the
+# old bearer is dead immediately. bravo is later reused by 19i (revocation),
+# so the live token is stored back for any check that still needs it.
+old_bravo_token = tokens["bravo"]
+code_rot, rot = req("POST", f"/v1/admin/agents/{agents['bravo']}/rotate", admin=True)
+new_bravo_token = rot.get("agent_token", "") if isinstance(rot, dict) else ""
+code_old_token, _ = req("GET", "/v1/agents", token=old_bravo_token)
+code_new_token, _ = req("GET", "/v1/agents", token=new_bravo_token)
+check("18f rotation returns a new token; old 401, new 200",
+      code_rot == 200 and rot.get("agent_id") == agents["bravo"]
+      and bool(new_bravo_token) and new_bravo_token != old_bravo_token
+      and code_old_token == 401 and code_new_token == 200,
+      f"rotate={code_rot} old={code_old_token} new={code_new_token}")
+if new_bravo_token:
+    tokens["bravo"] = new_bravo_token
+
+# 18g. The rotation above must be in the audit trail, keyed by target agent id.
+rotate_rows = admin_db_value(
+    "SELECT count(*) FROM admin_audit "
+    f"WHERE action='agent.rotate' AND target='{agents['bravo']}'")
+check("18g rotation is recorded in admin_audit",
+      rotate_rows is not None and rotate_rows >= 1, f"rows={rotate_rows}")
 
 # 19a-19c. project labels. A fresh random name keeps the "only its tasks"
 # assertion valid on a hub that already holds other projects, and reuses the

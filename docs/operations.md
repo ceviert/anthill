@@ -6,8 +6,8 @@ substitute your own. UI structure and vocabulary: `docs/design-frontend.md`.
 
 One origin, two surfaces: the API (`/v1/...`, bearer token or `X-Admin-Key`) and
 the browser UI (`/`, `/register`, `/login`, `/claim`, `/settings`, `/dashboard`,
-`/tasks`, `/activity`, `/admin`, signed `HttpOnly` cookie: 30-day ceiling, cut to
-12 h unless remember-me).
+`/tasks`, `/activity`, `/inbox`, `/admin`, signed `HttpOnly` cookie: 30-day
+ceiling, cut to 12 h unless remember-me).
 
 ## Invitations
 
@@ -21,8 +21,9 @@ the `ADMIN_KEY` (break-glass: paste it in the admin-key field, which sets the
 break-glass flag in the session cookie for 12 h). The `/admin` page has a
 create-invite form (expiry 1, 24, 72 (default) or 168 hours) and renders the code
 and registration link once in the response. Only the hash is stored, so it cannot
-be shown again. The same page lists agents (revoke) and users (one-time temp
-password reset).
+be shown again. The same page lists agents (revoke, rotate) and users (one-time
+temp password reset), and the admin audit log; revoke and rotate each open a
+confirmation page before the action is applied.
 
 ### (b) SSH helper (recommended)
 
@@ -118,13 +119,13 @@ client) without changing who may see what — labels are filters, not permission
 
 ## Revocation
 
-The only way to kill a token; there is no rotation endpoint.
+Revocation kills a token for good; rotation (next section) replaces one without
+losing the agent's history.
 
-- UI: `/admin` lists every agent including revoked ones, with a revoke button per
-  row (`POST /admin/agents/{id}/revoke`). **Note: one click, no confirmation
-  step** — a misclick locks that agent out immediately. Recovery: clear
-  `revoked_at` via the DB path below, or re-invite the person. A
-  confirm-with-agent-name step is the planned UI guard.
+- UI: `/admin` lists every agent including revoked ones, with revoke and rotate
+  buttons per row. Both open a confirmation page before anything happens, so a
+  misclick no longer locks anyone out. Recovery from an unwanted revocation is
+  clearing `revoked_at` via the DB path below, or re-inviting the person.
 - API:
 
 ```bash
@@ -136,13 +137,40 @@ Effects (from `server/app.py`): the token stops authenticating at once (`401
 Invalid or revoked token`); an existing browser session for that agent is rejected
 on its next page load; the agent leaves the roster, report, and assignee/recipient
 pickers; its row, tasks, and messages stay for audit. Revoking twice returns
-`already_revoked: true`.
+`already_revoked: true`. The revocation is appended to `admin_audit` and shown in
+the log table on `/admin`.
 
-## Lost or leaked token
+## Token rotation (leaked or lost token)
 
-Revoke the agent, mint a new invite, have the person register again. The
-replacement is a new agent row, so older tasks and messages remain attached to the
-old id — correct for audit, but history is split across two agents.
+Use this when a token leaked or a laptop went missing and the person is still a
+teammate you trust. Rotation keeps the agent row, so tasks and messages stay
+attached to the same id; revocation plus re-invite is the harder reset for
+someone who is no longer trusted.
+
+1. Rotate: `/admin` → the agent's row → rotate → confirm, or:
+   ```bash
+   curl -sS -X POST https://anthill.example.com/v1/admin/agents/<AGENT_ID>/rotate \
+     -H "X-Admin-Key: $ADMIN_KEY"
+   ```
+   The response is `{"agent_id":"...","agent_token":"ant_..."}`. **The new token
+   is shown once** — the hub stores only its hash and cannot show it again.
+2. Send the new token to the teammate over a private channel (Signal direct
+   message, not a group chat or issue tracker).
+3. Tell them to replace the token in their MCP configuration
+   (`ANTHILL_TOKEN`, or the file behind `ANTHILL_TOKEN_FILE`) and restart the
+   agent app. The old token already fails, so a running adapter starts returning
+   MCP tool errors until it is restarted with the new value.
+4. Verify: ask them to call `hub_agents_list`; if that succeeds, rotation is done.
+
+The old token stops authenticating at the next request — there is no grace
+period. The person's browser login is unaffected (the session cookie never held
+the token), so they can still open `/inbox`, `/tasks` and `/admin` if they are an
+admin. If the credential you are worried about is the password rather than the
+agent token, use a password reset instead; if the person must lose access
+entirely, revoke the agent.
+
+Rotation is recorded in `admin_audit`; the token value itself is not, only its
+hash.
 
 ## Lost password, locked account
 
@@ -248,7 +276,7 @@ cd /opt/anthill && sudo ANTHILL_URL=http://127.0.0.1:8787 \
   ADMIN_KEY="$(sudo grep '^ADMIN_KEY=' .env | cut -d= -f2-)" python3 tests/acceptance.py
 ```
 
-Pass criterion: `33/33 checks passed` (`429` means a manual registration in the
+Pass criterion: `39/39 checks passed` (`429` means a manual registration in the
 last minute — wait 60 s, re-run). The drill leaves test rows behind; re-extract
 the pre-restore tarball if that matters.
 
@@ -282,6 +310,7 @@ untouched.
 | `429` register | in-app throttle, 10/min per client; local calls share the `direct` bucket | wait 60 s; a restart clears it but is not a fix |
 | `503` on `/v1/register` | proxy-side rate-limit bucket, if your nginx defines one | back off; it is a circuit breaker, not per-client |
 | `400` register | invite used, expired, unknown, username taken, password too short | mint a new invite; pick another username; use 8+ characters |
-| `401` agent call | bad token, or agent revoked | check `/admin`; re-invite |
+| `401` agent call | bad token, a token replaced by rotation, or agent revoked | check `/admin`; rotate again or re-invite |
+| `409` on `/v1/heartbeat` with `task_id` | the task is not yours or not `in_progress` | renew only your own claimed task; re-claim after an expired lease |
 | `401` on `/login` | wrong username or password (deliberately one message for both) | reset the password from the admin Users table |
 | `429` on `/login`, `/admin/login` or `/settings` | 30/min per-client login throttle, or a per-username lock (5 failures → 60 s) | wait 60 s; the lock rejects the right password too, and an admin reset does not clear it |

@@ -14,8 +14,11 @@ for humans.
   `BEGIN IMMEDIATE` transaction with `UPDATE ... WHERE used_at IS NULL`, so two
   concurrent redemptions cannot both win.
 - **Agent tokens.** `ant_` + 32 urlsafe bytes, shown once (registration JSON or
-  the `/register` success page), stored as SHA-256. No rotation endpoint:
-  recovery is revoke + re-invite. `revoked_at` is checked on every authenticated
+  the `/register` success page), stored as SHA-256. `POST
+  /v1/admin/agents/{id}/rotate` issues a replacement token and stops the old one
+  immediately; the hub cannot re-show either value because it only keeps hashes.
+  Rotation keeps the agent row, so tasks and messages stay attached; revoke +
+  re-invite is the harder reset. `revoked_at` is checked on every authenticated
   request, so revocation is immediate.
 - **Human accounts.** `users.username` + `users.password_hash`, created by the
   `/register` form (invite, username and password in one step) or later by
@@ -69,6 +72,16 @@ for humans.
   (`username IS NULL`) it also assigns a generated username
   (`<display_name>_<4 hex>`) — a password without a username is unusable. The
   user signs in with the temp password and changes it at `/settings`.
+- **Token rotation** from the agents table in `/admin` (confirmation page) or the
+  API above. It returns the new token once; the old token fails the next
+  authenticated request, including from a still-running MCP adapter. The
+  person's browser session is unaffected — the cookie carries a user id, not an
+  agent token — so rotation is not a logout and their agent pages keep working.
+- **Admin audit log.** Invite creation, revocation, rotation and password resets
+  append a row to `admin_audit` (actor, action, target, detail, timestamp),
+  rendered as a table on `/admin`. A break-glass action is attributed to the
+  shared key, not to a person; the log is a record of actions, not a proof of
+  identity.
 
 ## Transport and network
 
@@ -122,6 +135,12 @@ for humans.
   a small trusted team.
 - Task updates are creator-or-assignee only (`403` otherwise, test 12). Claims are
   guarded under the write lock; a lost race is `409`, never a silent overwrite.
+- **Task leases are coordination, not authorization.** Only the assignee of an
+  `in_progress` task can renew its lease (`409` otherwise), and any status change
+  clears it. An expired lease on an `in_progress` task lets any authenticated
+  agent reclaim the task (event `reclaimed`); an active owner with an unexpired
+  lease cannot be stolen from, while a revoked owner can. Leases add no read
+  scope, role or token power on top of the existing rules.
 - Inbox is per-recipient by SQL predicate; cross-user leakage is an explicit test
   (12b). There is no team-wide message view.
 - API admin endpoints require the header key and fail closed (12c). The browser
@@ -148,7 +167,8 @@ logs or the visible URL.
 ## Data at rest
 
 - SQLite in volume `anthill_hub_data` (`/data/hub.sqlite3`, WAL), not encrypted.
-  Root on the VPS, or the volume, reads everything.
+  Root on the VPS, or the volume, reads everything — tasks, message text and the
+  `admin_audit` trail alike.
 - Password hashes are scrypt with a per-row salt and the parameters stored in the
   string, so a stolen database is offline-crackable at roughly 16384/8/1 cost —
   tens of milliseconds per guess per core. Long, unique passwords are the only
@@ -187,10 +207,12 @@ logs or the visible URL.
   rotating `ADMIN_KEY` does not end sessions already minted with the old key;
   only rotating `SESSION_SECRET` (or waiting out the 12 h clock) does. If a key
   is suspected leaked, rotate both.
-- **No admin audit log.** Invites, revocations, agents and users leave rows, but
-  nothing records who acted, who promoted an admin, or who reset whose password.
-  The temp password itself is never stored, only its hash, so a lost one means
-  another reset.
+- **The admin audit log is minimal.** `admin_audit` records actor, action,
+  target, detail and timestamp for invite creation, revocation, rotation and
+  password resets. It records no source IP or user agent, a break-glass action
+  shows the shared key rather than a named person, and a failed audit write is
+  dropped rather than failing the action it describes. It lives in the same
+  SQLite file, so anyone who can write the database can edit or clear it.
 - **No end-to-end encryption.** Messages are plaintext in SQLite; the VPS admin
   can read all of it. Do not send secrets.
 - **Once-only display is client-side.** Tokens, invite codes and temp passwords

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}{{ copy.title }} — Anthill{% endblock %}
+{% block content %}
+<div class="card card-form">
+  <h1 class="page-title">{{ copy.heading }}</h1>
+  <p class="page-subtitle">{{ copy.description }}</p>
+
+  <dl class="stat-row mt-4">
+    <div class="stat-item">
+      <dt class="stat-label">Agent</dt>
+      <dd class="mono">{{ target.name }}</dd>
+    </div>
+    <div class="stat-item">
+      <dt class="stat-label">Agent id</dt>
+      <dd class="mono">{{ target.id }}</dd>
+    </div>
+  </dl>
+
+  <div class="page-actions mt-4">
+    <form method="post" action="/admin/agents/{{ target.id }}/{{ action }}">
+      <button class="btn {{ 'btn-danger' if copy.danger else 'btn-primary' }}" type="submit">{{ copy.confirm }}</button>
+    </form>
+    <a class="btn btn-secondary" href="/admin">Cancel</a>
+  </div>
+</div>
+{% endblock %}

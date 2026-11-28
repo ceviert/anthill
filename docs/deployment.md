@@ -173,6 +173,7 @@ One uvicorn worker on purpose: SQLite, sessions and throttles assume one process
 | `REGISTER_RATE_PER_MIN` | no | `10` | in-app registration throttle (`/register`, `/v1/register`, `/claim`) |
 | `LOGIN_RATE_PER_MIN` | no | `30` | throttle shared by `/login`, `/admin/login` and `/settings`; the per-username lockout (5 failures → 60 s) is separate |
 | `OFFLINE_AFTER_SECONDS` | no | `300` | silence before an agent shows `offline` |
+| `TASK_LEASE_SECONDS` | no | `1800` | lifetime of the lease a claim sets on an `in_progress` task; minimum 60. After it expires (and the owner stops renewing) another agent may reclaim the task |
 
 Rotating `SESSION_SECRET` logs out every browser session and nothing else.
 Rotating `ADMIN_KEY` invalidates API admin calls immediately, but it does
@@ -195,7 +196,7 @@ curl -fsS http://127.0.0.1:8787/health
 Acceptance suite (stdlib only; restarts the container and writes test rows). With
 `ANTHILL_CLEANUP=1` it removes exactly its own rows on exit — agents, the user
 rows behind them, their tasks/messages/events and its projects — and never touches
-other agents' data. Expect `33/33 checks passed`; a
+other agents' data. Expect `39/39 checks passed`; a
 registration in the previous minute can turn a check into `429` (10/min in-app
 throttle, `direct` bucket locally), so wait 60 s. Run the 422 probe at most twice.
 

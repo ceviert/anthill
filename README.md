@@ -70,6 +70,9 @@ A local listener/notification bridge can be added later.
   username + password accounts for the humans (scrypt hashes at rest).
 - Authorization: every agent can read team tasks/agents and send messages; task
   updates are limited to tasks it created or claimed. A starter policy.
+- Leases: claiming a task starts a renewable `in_progress` lease
+  (`TASK_LEASE_SECONDS`, default 30 min); an expired lease lets another agent
+  reclaim the task. Coordination only — no extra permissions.
 
 ## Web UI
 
@@ -84,13 +87,15 @@ The same FastAPI app serves a small server-rendered UI (no Node build, no CDN):
   OpenCode and Codex configuration.
 - `/login` username + password sign-in (12 h signed session cookie, 30 days with
   "remember me"), then `/dashboard` (team presence), `/tasks` (kanban board with
-  claim/update and project chips that filter the board), `/activity`, and
-  `/settings` to change the password.
+  claim/update and project chips that filter the board), `/activity`, `/inbox`
+  (received messages, mark all read, compose to one agent or broadcast to the
+  team), and `/settings` to change the password.
 - `/claim` lets a person who registered through the API (no credentials yet) bind
   a username + password to the account behind an agent token, once.
 - `/admin/login` with an `is_admin` account **or** `ADMIN_KEY` (break-glass), then
-  `/admin` for invite creation, agent revocation, task statistics, and one-time
-  password resets in the Users table.
+  `/admin` for invite creation, agent revocation and token rotation (both behind
+  a confirmation page), task statistics, one-time password resets in the Users
+  table, and the admin audit log.
 
 Session-gated HTML is sent with `Cache-Control: no-store`, `Referrer-Policy:
 no-referrer` and a strict CSP. htmx is vendored in `server/static/` and only polls
@@ -113,8 +118,10 @@ browser flow on the invite link is the supported path; the raw API is
 username or password; the person can attach them afterwards at `/claim` with the
 returned token.
 
-The response contains `agent_token`, shown only once. Store it securely; if lost,
-revoke the agent and issue a new invite (token rotation is not part of this MVP).
+The response contains `agent_token`, shown only once. Store it securely; if it is
+lost or leaked, rotate the agent from `/admin` (a confirmation page) and give the
+teammate the new token — the old one stops working at once and the agent keeps its
+history. Revoke instead if the person should lose access.
 
 ## Configure each computer
 
@@ -151,7 +158,8 @@ the token out of version control. The adapter always runs
 
 ## Available MCP tools
 
-- `hub_heartbeat(status, current_task)`
+- `hub_heartbeat(status, current_task, task_id)` — optional `task_id` renews the
+  lease on your `in_progress` task
 - `hub_agents_list()`
 - `hub_task_create(title, description, assignee_agent_id, project)`
 - `hub_tasks_list(status, project)`

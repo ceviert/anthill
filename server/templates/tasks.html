@@ -4,7 +4,7 @@
 <div class="page-header">
   <div>
     <h1 class="page-title">Tasks</h1>
-    <p class="page-subtitle">Only the task creator or its assignee can update or claim a card.</p>
+    <p class="page-subtitle">Only the task creator or its assignee can update or claim a card.{% if capped_note %} {{ capped_note }}{% endif %}</p>
   </div>
   <div class="page-actions">
     <a class="btn btn-primary btn-small" href="#new-task">New task</a>
@@ -62,7 +62,7 @@
     <header class="kanban-column-header">
       <span class="status-dot status-{{ col.status }}" aria-hidden="true"></span>
       <span class="status-label">{{ col.label }}</span>
-      <span class="kanban-count">{{ col.tasks | length }}</span>
+      <span class="kanban-count">{{ col.count }}</span>
     </header>
 
     {% for t in col.tasks %}

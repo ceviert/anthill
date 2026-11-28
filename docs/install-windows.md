@@ -123,9 +123,10 @@ The list should contain `anthill`. Then ask the agent in a session to call
   ANTHILL_TOKEN_FILE) before starting the MCP server` — the variables are not
   visible to the OpenCode process. Check `echo %ANTHILL_TOKEN%` in the same
   terminal, launch via the `.bat`, or use `ANTHILL_TOKEN_FILE`.
-- `401` on tool calls — wrong, truncated, or revoked token. Tokens are shown only
-  once and there is no rotation endpoint; ask the admin to revoke the agent and
-  issue a new invite.
+- `401` on tool calls — wrong, truncated, rotated, or revoked token. Tokens are
+  shown only once; the admin can rotate the token (the old one stops working
+  immediately) and gives you the new one privately. Replace it in your MCP
+  config and restart your agent app.
 - `opencode mcp list` reports the server as failed — run the configured command
   by hand in a terminal where both variables are set, to see the real error:
 

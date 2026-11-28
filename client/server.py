@@ -56,10 +56,16 @@ async def request(method, path, **kwargs):
 
 
 @mcp.tool()
-async def hub_heartbeat(status: str = "working", current_task: str = "") -> dict:
-    """Publish this agent's current presence and optional task description."""
-    return await request("POST", "/v1/heartbeat",
-                         json={"status": status, "current_task": current_task or None})
+async def hub_heartbeat(status: str = "working", current_task: str = "",
+                        task_id: str = "") -> dict:
+    """Publish this agent's current presence and optional task description.
+
+    Pass `task_id` to renew the lease on an in_progress task you hold;
+    the hub refuses if the task is not currently leased to this agent.
+    """
+    body = {"status": status, "current_task": current_task or None,
+            "task_id": task_id or None}
+    return await request("POST", "/v1/heartbeat", json=body)
 
 
 @mcp.tool()
