@@ -242,8 +242,8 @@ jobs:
           con = sqlite3.connect("/data/hub.sqlite3")
 
           version = con.execute("PRAGMA user_version").fetchone()[0]
-          if version != 2:
-              problems.append("user_version=%r, expected 2" % version)
+          if version != 3:
+              problems.append("user_version=%r, expected 3" % version)
 
           user_cols = {row[1] for row in con.execute("PRAGMA table_info(users)")}
           for column in ("username", "password_hash", "is_admin"):
@@ -253,6 +253,14 @@ jobs:
           task_cols = {row[1] for row in con.execute("PRAGMA table_info(tasks)")}
           if "project_id" not in task_cols:
               problems.append("tasks.project_id missing")
+          if "lease_expires_at" not in task_cols:
+              problems.append("tasks.lease_expires_at missing")
+
+          audit = con.execute(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name='admin_audit'"
+          ).fetchone()
+          if not audit:
+              problems.append("admin_audit table missing")
 
           projects = con.execute(
               "SELECT name FROM sqlite_master WHERE type='table' AND name='projects'"
@@ -283,7 +291,7 @@ jobs:
               print("FAIL " + problem)
           if problems:
               raise SystemExit(1)
-          print("OK user_version=2, credential columns present, legacy rows intact")
+          print("OK user_version=3, credential/lease/audit schema present, legacy rows intact")
           PY
       - name: Container logs
         if: always()
