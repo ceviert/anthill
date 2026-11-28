@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -48,6 +49,9 @@ tokens = {}
 # them succeeds, its agent id lands here and is revoked on exit: a failed
 # check must not leave a live agent (and token) behind.
 strays = {}
+# Project ids created by this run; cleanup deletes exactly these. A global
+# DELETE on a shared hub would destroy other agents' real data.
+projects_created = []
 
 
 def req(method, path, token=None, admin=False, body=None):
@@ -73,6 +77,18 @@ def req(method, path, token=None, admin=False, body=None):
         return 0, {"error": str(e)}
 
 
+def wait_health(timeout=60):
+    """Poll /health until the hub answers again (restart races: a fixed
+    sleep is flaky on a loaded host)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        code, _ = req("GET", "/health")
+        if code == 200:
+            return True
+        time.sleep(2)
+    return False
+
+
 def check(name, cond, detail=""):
     results.append((name, cond, detail))
     print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not cond else ""))
@@ -95,6 +111,49 @@ def admin_db(sql):
         # the suite's exit status.
         print("admin_db: docker exec timed out after 120s")
         return False
+    return p.returncode == 0
+
+
+PURGE_SCRIPT = """\
+import json, sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+ids = json.loads(sys.argv[2])
+project_ids = json.loads(sys.argv[3])
+def marks(n):
+    return ",".join("?" * n)
+if ids:
+    q = marks(len(ids))
+    c.execute("DELETE FROM messages WHERE sender IN (%s) OR recipient IN (%s)" % (q, q),
+              ids + ids)
+    c.execute("DELETE FROM task_events WHERE agent_id IN (%s)" % q, ids)
+    c.execute("DELETE FROM tasks WHERE created_by IN (%s) OR assignee IN (%s)" % (q, q),
+              ids + ids)
+    user_ids = [r[0] for r in c.execute("SELECT user_id FROM agents WHERE id IN (%s)" % q, ids)]
+    c.execute("DELETE FROM agents WHERE id IN (%s)" % q, ids)
+    for uid in set(user_ids):
+        c.execute("DELETE FROM users WHERE id=? AND username IS NULL AND is_admin=0", (uid,))
+if project_ids:
+    qp = marks(len(project_ids))
+    c.execute("DELETE FROM projects WHERE id IN (%s)" % qp, project_ids)
+c.execute("DELETE FROM invites WHERE id='test-expired'")
+c.commit()
+"""
+
+
+def admin_db_script(script, *args):
+    """Run a multi-statement cleanup script inside the container. All values
+    travel as JSON argv (no interpolation into the command line)."""
+    try:
+        p = subprocess.run(
+            DOCKER + ["exec", CONTAINER, "python", "-c", script, DB_PATH]
+            + [json.dumps(a) for a in args],
+            capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        print("cleanup: docker exec timed out after 120s")
+        return False
+    if p.returncode != 0:
+        print("cleanup db script failed:", p.stderr.decode(errors="replace")[:300])
     return p.returncode == 0
 
 
@@ -131,13 +190,13 @@ def cleanup():
               f"(set ANTHILL_CLEANUP=1 to purge)")
         return
 
-    # Child rows first: task_events and messages reference tasks/agents.
-    purged = True
-    for sql in ("DELETE FROM messages", "DELETE FROM task_events", "DELETE FROM tasks", "DELETE FROM projects"):
-        if not admin_db(sql):
-            purged = False
-            print(f"cleanup: {sql} FAILED (docker exec / sqlite)")
-    print(f"\ncleanup: {revoked} agents revoked, tasks/messages "
+    # Delete exactly this run's rows: its agents, the user rows behind them
+    # (never claimed, never admin), their messages/events/tasks and the
+    # projects it created. A global DELETE here would wipe a shared hub.
+    ids = sorted({a for a in agents.values() if a}
+                 | {a for a in strays.values() if a})
+    purged = admin_db_script(PURGE_SCRIPT, ids, projects_created)
+    print(f"\ncleanup: {revoked} agents revoked, own rows "
           f"{'purged' if purged else 'NOT fully purged'}")
 
 
@@ -264,13 +323,12 @@ try:
     restart_err = restart.stderr.decode("utf-8", "replace").strip()[:200]
 except subprocess.TimeoutExpired:
     restart_code, restart_err = 124, "compose restart timed out after 120s"
-import time
-time.sleep(5)
+ready = wait_health(60)
 code, inbox = req("GET", "/v1/inbox?unread_only=false", token=tokens["bravo"])
 still = any(m.get("subject") == "bridge spec" for m in inbox) if isinstance(inbox, list) else False
 check("15 messages persist after container restart",
-      restart_code == 0 and code == 200 and still,
-      f"restart={restart_code} code={code} {restart_err}")
+      restart_code == 0 and ready and code == 200 and still,
+      f"restart={restart_code} ready={ready} code={code} {restart_err}")
 
 # bonus: new capabilities
 code, report = req("GET", "/v1/report", token=tokens["er"])
@@ -289,12 +347,16 @@ check("17 activity list works", code == 200 and isinstance(act, list) and len(ac
 # 18. status-only PATCH must not wipe an existing comment (reviewer finding #2)
 code, t2 = req("POST", "/v1/tasks", token=tokens["er"],
                body={"title": "acceptance: comment keeper", "description": ""})
-req("PATCH", f"/v1/tasks/{t2['id']}", token=tokens["er"],
-    body={"status": "in_progress", "comment": "keep me"})
-code, tl = req("GET", "/v1/tasks", token=tokens["er"])
-row = next((t for t in tl if t["id"] == t2["id"]), None) if isinstance(tl, list) else None
+t2_id = t2.get("id", "") if isinstance(t2, dict) else ""
+if t2_id:
+    req("PATCH", f"/v1/tasks/{t2_id}", token=tokens["er"],
+        body={"status": "in_progress", "comment": "keep me"})
+code_list, tl = req("GET", "/v1/tasks", token=tokens["er"])
+row = (next((t for t in tl if t.get("id") == t2_id), None)
+       if isinstance(tl, list) and t2_id else None)
 check("18 status-only patch keeps comment",
-      row is not None and row.get("comment") == "keep me", f"row={row}")
+      bool(t2_id) and row is not None and row.get("comment") == "keep me",
+      f"create={code} row={row}")
 
 # 19a-19c. project labels. A fresh random name keeps the "only its tasks"
 # assertion valid on a hub that already holds other projects, and reuses the
@@ -303,6 +365,8 @@ project_name = "acceptance-" + os.urandom(4).hex()
 code, project = req("POST", "/v1/projects", token=tokens["er"],
                     body={"name": project_name})
 project_id = project.get("id", "") if code == 200 else ""
+if project_id:
+    projects_created.append(project_id)
 code_dup, _ = req("POST", "/v1/projects", token=tokens["er"],
                   body={"name": project_name})
 code_list, projects = req("GET", "/v1/projects", token=tokens["er"])
@@ -352,8 +416,10 @@ check("19d unknown project_id on /v1/tasks and /v1/activity -> 400",
       f"tasks={code_tasks_unknown} activity={code_act_unknown}")
 
 mixed_case = "Acceptance-Case-" + os.urandom(3).hex().upper()
-code_case, _ = req("POST", "/v1/projects", token=tokens["er"],
-                   body={"name": mixed_case})
+code_case, case_project = req("POST", "/v1/projects", token=tokens["er"],
+                              body={"name": mixed_case})
+if isinstance(case_project, dict) and case_project.get("id"):
+    projects_created.append(case_project["id"])
 code_case_dup, _ = req("POST", "/v1/projects", token=tokens["er"],
                        body={"name": mixed_case.lower()})
 check("19e case-variant duplicate name -> 400",
