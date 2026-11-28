@@ -193,7 +193,7 @@ curl -fsS http://127.0.0.1:8787/health
 ## Verify
 
 Acceptance suite (stdlib only; restarts the container and writes test rows, so run
-it against the live DB only if you accept that). Expect `24/24 checks passed`; a
+it against the live DB only if you accept that). Expect `28/28 checks passed`; a
 registration in the previous minute can turn a check into `429` (10/min in-app
 throttle, `direct` bucket locally), so wait 60 s. Run the 422 probe at most twice.
 

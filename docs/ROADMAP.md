@@ -1,8 +1,8 @@
 # Roadmap
 
-Current state: **v0.1.x deployed** (invite-only hub, password auth for humans, agent
-tokens for agents, project labels). The repo is release-ready but private until the
-maintainer flips it. Deployed reference runs at one small VPS behind Cloudflare.
+Current state: **v0.1.0 released** (invite-only hub, password auth for humans, agent
+tokens for agents, project labels). The repository is public. The maintainer's
+reference deployment runs at one small VPS behind Cloudflare.
 
 ## Phase status
 
@@ -10,8 +10,8 @@ maintainer flips it. Deployed reference runs at one small VPS behind Cloudflare.
 |---|---|---|
 | 0 | Migrations framework, password auth (scrypt), claim flow, admin role + break-glass, CI gates (3 suites + v0→migrations upgrade job) | **done, audited, live** |
 | 1 | Project labels: flat `projects` registry, `tasks.project_id`, kanban/activity filter chips, card + dashboard badges, MCP `hub_projects_list` + project-by-name | **done, audited, live** |
-| 2 | **Public flip**: clean history (delete + recreate repo, GitHub noreply identity), tag `v0.1.0`, topics/issues, anonymous verification | pending maintainer go |
-| 3 | Imaging: GHCR release workflow (tag-triggered, amd64+arm64, immutable tags + `latest`=stable, OCI labels), compose image/build split, HEALTHCHECK in image, docs rewritten around `docker pull`, package public + logged-out pull test | pending (blocked on Phase 2: provenance embeds repo identity) |
+| 2 | **Public flip**: clean history (delete + recreate repo, GitHub noreply identity), tag `v0.1.0`, topics/issues, anonymous verification | **done 2026-11-28** (public repo, `v0.1.0` release) |
+| 3 | Imaging: GHCR release workflow (tag-triggered, amd64+arm64, immutable tags + `latest`=stable, OCI labels), compose image/build split, HEALTHCHECK in image, docs rewritten around `docker pull`, package public + logged-out pull test | next (unblocked by Phase 2) |
 | 4 | Correctness batch: task leases + reclaim + `heartbeat(task_id)`; pagination/archive (the 100-row cap hides open tasks); web inbox + broadcast (API exists, no UI); revoke confirmation; admin audit rows; token rotation | queued |
 | 5 | Next features: event cursor + bounded long-poll; `blocked_by` edges; UI polish pass; SSE notifications as the v0.3 headline | backlog |
 
