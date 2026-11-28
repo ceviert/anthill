@@ -55,13 +55,13 @@ Design spec: `docs/design-frontend.md`.
 | POST | `/v1/heartbeat` | agent | `status` in `working|idle|blocked`, optional `current_task` (<=200) | 200, 401, 422 |
 | POST | `/v1/tasks` | agent | create task; `title` 1-200, `description` <=5000, optional `assignee_agent_id`, optional `project_id` (unknown id -> `404`) | 200, 401, 404, 422 |
 | GET | `/v1/tasks` | agent | newest first, max 100; optional `?status=`, optional `?project_id=` (unknown id -> `400`) | 200, 400, 401 |
-| POST | `/v1/tasks/{id}/claim` | agent | claim unassigned or own task; sets `in_progress` | 200, 401, 404, 409 |
+| POST | `/v1/tasks/{id}/claim` | agent | claim unassigned or own task; sets `in_progress`. `409` when the task is someone else's, and also when it is already `done` (even your own) — reopen it with a `PATCH` first | 200, 401, 404, 409 |
 | PATCH | `/v1/tasks/{id}` | creator or assignee | `status`, optional `comment` (<=2000); omitting `comment` preserves it | 200, 401, 403, 404, 422 |
 | POST | `/v1/messages` | agent | `to_agent_id`, `subject` 1-200, `body` 1-5000 | 200, 401, 404, 422 |
 | POST | `/v1/projects` | agent | create a project label; `name` 1-40, unique case-insensitively; duplicate or blank -> `400` | 200, 400, 401, 422 |
 | GET | `/v1/projects` | agent | project labels, each with a per-status `task_counts` map | 200, 401 |
-| GET | `/v1/inbox` | agent | own messages; `?unread_only=true` default; read-only, max 100 | 200, 401 |
-| POST | `/v1/inbox/read` | agent | mark messages read; optional `{"message_ids": [...]}`, omitted marks all unread | 200, 401, 422 |
+| GET | `/v1/inbox` | agent | own messages, max 100. `?unread_only=true` (default) is ordered **oldest first** by `created_at`; `?unread_only=false` is ordered **newest first**. The asymmetric order is deliberate, not a bug: the unread path is a drain-the-queue view, the full path is a history view | 200, 401 |
+| POST | `/v1/inbox/read` | agent | mark messages read; optional `{"message_ids": [...]}`, omitted marks all unread; more than 200 ids -> `400` | 200, 401, 422 |
 | GET | `/v1/activity` | agent | task events; `?limit=` 1-200, default 50; optional `?project_id=` (unknown id -> `400`, same rule as `/v1/tasks`) | 200, 400, 401 |
 | GET | `/v1/report` | agent | task counts, per-agent load, last 10 events | 200, 401 |
 | GET | `/v1/admin/agents` | admin | all agents incl. revoked, with `revoked_at` | 200, 403 |
@@ -112,6 +112,15 @@ curl -sS -X POST https://anthill.example.com/v1/admin/invites \
   everything, while the polled `/fragments/activity` partial drops the bad
   filter silently so the message does not reappear on every poll.
 - List endpoints cap at 100 rows; inbox is recipient-only.
+- Inbox ordering differs per path on purpose. `GET /v1/inbox` with
+  `unread_only=true` (the default) returns the 100 oldest unread messages in
+  ascending `created_at` order, because that call is meant to drain a backlog.
+  `GET /v1/inbox?unread_only=false` returns the 100 newest messages in
+  descending order, because that call is a history view. Do not assume callers
+  can treat the two lists as identically sorted.
+- `POST /v1/inbox/read` accepts at most 200 `message_ids`; a longer list is
+  rejected with `400 {"detail": "Too many message ids (max 200)"}` rather than
+  silently truncated. Omit the field to mark everything unread as read.
 
 ## MCP tools (`client/server.py`)
 

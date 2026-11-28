@@ -94,6 +94,9 @@
         <details class="task-update">
           <summary class="btn btn-secondary btn-small">Update</summary>
           <form class="form form-stack mt-2" method="post" action="/tasks/{{ t.id }}/update">
+            {% if active_project %}
+            <input type="hidden" name="project_id" value="{{ active_project }}">
+            {% endif %}
             <div class="form-row-stacked">
               <label class="form-label" for="status-{{ t.id }}">Status</label>
               <select class="form-select" id="status-{{ t.id }}" name="status">

@@ -10,7 +10,7 @@ if [ "$HOURS" -lt 1 ] || [ "$HOURS" -gt 168 ]; then
   echo "hours must be 1-168" >&2; exit 1
 fi
 
-AK=$(grep '^ADMIN_KEY=' .env | cut -d= -f2-)
+AK=$(grep '^ADMIN_KEY=' .env | cut -d= -f2- || true)
 if [ -z "$AK" ]; then echo "ADMIN_KEY missing in .env" >&2; exit 1; fi
 
 # Public URL prefix for the invite link. Override with PUBLIC_BASE_URL in

@@ -66,10 +66,15 @@ jobs:
           PY
 
   integration:
-    name: Acceptance + UI + auth (fresh container)
+    name: Acceptance + UI + auth + MCP (fresh container)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # setup-python guarantees a venv/ensurepip-capable interpreter: the MCP
+      # smoke step below builds a client venv from it.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Generate .env for the compose stack
         run: |
           ADMIN_KEY="$(openssl rand -hex 32)"
@@ -120,6 +125,7 @@ jobs:
           ANTHILL_URL=http://127.0.0.1:8787 \
           ANTHILL_CONTAINER=anthill-hub \
           ANTHILL_DOCKER=docker \
+          ANTHILL_CLEANUP=1 \
           ADMIN_KEY="$ADMIN_KEY" \
           python3 tests/ui_smoke.py
       - name: Pause before the auth suite
@@ -134,6 +140,26 @@ jobs:
           ANTHILL_DOCKER=docker \
           ADMIN_KEY="$ADMIN_KEY" \
           python3 tests/auth_smoke.py
+      - name: MCP smoke suite (stdio shim against the same live hub)
+        # Uses the stack already running above. The shim is spawned from a
+        # repo venv (tests/mcp_smoke.py prefers .venv/bin/python), and its
+        # token comes from a throwaway registration on the CI volume.
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet -r client/requirements.txt
+          INVITE="$(curl -fsS -X POST http://127.0.0.1:8787/v1/admin/invites \
+            -H "X-Admin-Key: $ADMIN_KEY" -H 'Content-Type: application/json' \
+            -d '{"expires_in_hours":1}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["invite_code"])')"
+          TOKEN="$(curl -fsS -X POST http://127.0.0.1:8787/v1/register \
+            -H 'Content-Type: application/json' \
+            -d "{\"invite_code\":\"$INVITE\",\"display_name\":\"MCP Smoke\",\"agent_name\":\"mcp-smoke-agent\"}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["agent_token"])')"
+          echo "::add-mask::$TOKEN"
+          ANTHILL_URL=http://127.0.0.1:8787 \
+          ANTHILL_TOKEN="$TOKEN" \
+          python3 tests/mcp_smoke.py
       - name: Container logs
         if: always()
         run: docker compose logs --tail=100
@@ -176,6 +202,12 @@ jobs:
         # its -wal/-shm next to the file and needs the directory writable.
         # The file goes in over stdin rather than a bind mount, which keeps the
         # job free of host-path/SELinux surprises.
+        #
+        # ANTHILL_SEED_ALLOW_UNLINK=1: tests/seed_v0.py refuses to replace an
+        # existing file named hub.sqlite3 unless that opt-in is set, so a
+        # re-run cannot be mistaken for a live-install overwrite.
+        env:
+          ANTHILL_SEED_ALLOW_UNLINK: "1"
         run: |
           volume="${COMPOSE_PROJECT_NAME}_hub_data"
           docker volume create "$volume"

@@ -8,23 +8,28 @@ REST.
 
 Usage:
     ANTHILL_TOKEN_FILE=~/.tokens/anthill.key python3 tests/mcp_smoke.py
-    (ANTHILL_URL defaults to https://anthill.example.com)
+    ANTHILL_TOKEN=ant_... ANTHILL_URL=http://127.0.0.1:8787 python3 tests/mcp_smoke.py
+    (ANTHILL_URL defaults to https://anthill.example.com; the hub_heartbeat
+    call writes presence for the agent behind the token)
 
 Requires: the client venv (mcp + httpx installed). Exits non-zero on failure.
 """
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 CLIENT = REPO / "client" / "server.py"
 BASE = os.environ.get("ANTHILL_URL", "https://anthill.example.com")
+TOKEN = os.environ.get("ANTHILL_TOKEN", "").strip()
 token_file = os.environ.get("ANTHILL_TOKEN_FILE")
-if not token_file:
-    sys.exit("set ANTHILL_TOKEN_FILE=<path to your token file>")
-TOKEN = pathlib.Path(token_file).read_text().strip()
+if not TOKEN and token_file:
+    TOKEN = pathlib.Path(token_file).read_text().strip()
+if not TOKEN:
+    sys.exit("set ANTHILL_TOKEN or ANTHILL_TOKEN_FILE=<path to your token file>")
 
 # Prefer the repo venv if present
 py = REPO / ".venv" / "bin" / "python"
@@ -60,8 +65,17 @@ send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
       "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                  "clientInfo": {"name": "anthill-smoke", "version": "1.0"}}})
 init = recv(1)
-ok = init.get("result", {}).get("serverInfo", {}).get("name") == "anthill"
-print(("PASS" if ok else "FAIL") + "  initialize (serverInfo.name=anthill)")
+init_result = init.get("result", {})
+server_info = init_result.get("serverInfo", {})
+# The handshake result must carry a protocol version the client can negotiate
+# against. Do not pin a specific version here: the server picks it. Only insist
+# it is a non-empty, single-token string like "2024-11-05".
+protocol = init_result.get("protocolVersion")
+protocol_ok = (isinstance(protocol, str) and protocol != ""
+               and re.fullmatch(r"[0-9A-Za-z._-]+", protocol) is not None)
+ok = server_info.get("name") == "anthill" and protocol_ok
+print(("PASS" if ok else "FAIL") + "  initialize (serverInfo.name=anthill, "
+      f"protocolVersion={protocol!r})")
 if not ok:
     failures.append("initialize")
 

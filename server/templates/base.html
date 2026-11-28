@@ -27,7 +27,7 @@
         {% if is_admin %}
           <a class="nav-link{% if path.startswith('/admin') %} nav-link-active{% endif %}" href="/admin">Admin</a>
         {% endif %}
-        {% if not agent and not session_user %}
+        {% if not agent and not session_user and not is_admin %}
           <a class="nav-link{% if path == '/login' %} nav-link-active{% endif %}" href="/login">Login</a>
           <a class="nav-link{% if path == '/register' %} nav-link-active{% endif %}" href="/register">Register</a>
         {% endif %}

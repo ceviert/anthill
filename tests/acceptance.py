@@ -44,6 +44,10 @@ CLEANUP = os.environ.get("ANTHILL_CLEANUP", "0").strip() == "1"
 results = []
 agents = {}
 tokens = {}
+# Registrations that are expected to fail. If a guard is broken and one of
+# them succeeds, its agent id lands here and is revoked on exit: a failed
+# check must not leave a live agent (and token) behind.
+strays = {}
 
 
 def req(method, path, token=None, admin=False, body=None):
@@ -62,11 +66,10 @@ def req(method, path, token=None, admin=False, body=None):
             return e.code, json.loads(e.read() or b"{}")
         except Exception:
             return e.code, {}
-    except (urllib.error.URLError, ConnectionError, OSError):
-        # server still booting / restart in flight: treat as unreachable
-        return 0, {}
-    except urllib.error.URLError as e:
-        # Endpoint down: fail the checks instead of aborting before cleanup.
+    except (urllib.error.URLError, ConnectionError, OSError) as e:
+        # Endpoint down or a restart in flight: fail the affected checks
+        # instead of aborting before cleanup (HTTPError is handled above, so
+        # this is the only unreachable-host path).
         return 0, {"error": str(e)}
 
 
@@ -79,13 +82,19 @@ def admin_db(sql):
     """One-shot sqlite statement inside the container's volume. SQL passed
     as argv (no f-string interpolation into python -c); non-zero exit is
     reported to the caller instead of crashing the suite."""
-    p = subprocess.run(
-        DOCKER + ["exec", CONTAINER, "python", "-c",
-                  "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
-                  "c.execute(sys.argv[2]); c.commit()",
-                  DB_PATH, sql],
-        capture_output=True,
-    )
+    try:
+        p = subprocess.run(
+            DOCKER + ["exec", CONTAINER, "python", "-c",
+                      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                      "c.execute(sys.argv[2]); c.commit()",
+                      DB_PATH, sql],
+            capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        # atexit handlers must not raise: an escaping exception would change
+        # the suite's exit status.
+        print("admin_db: docker exec timed out after 120s")
+        return False
     return p.returncode == 0
 
 
@@ -110,9 +119,12 @@ def cleanup():
     crash halfway through still revokes what was created. Agents are always
     revoked; row deletion happens only when ANTHILL_CLEANUP=1."""
     revoked = 0
-    for agent_id in sorted({a for a in agents.values() if a}):
+    for agent_id in sorted({a for a in agents.values() if a}
+                           | {a for a in strays.values() if a}):
         if revoke(agent_id):
             revoked += 1
+        else:
+            print(f"cleanup: revoking agent {agent_id} failed")
 
     if not CLEANUP:
         print(f"\ncleanup: {revoked} agents revoked, tasks/messages purge skipped "
@@ -144,18 +156,24 @@ invite_code = inv.get("invite_code", "")
 code1, reg1 = req("POST", "/v1/register",
                   body={"invite_code": invite_code, "display_name": "alpha",
                         "agent_name": "alpha-agent"})
-code2, _ = req("POST", "/v1/register",
-               body={"invite_code": invite_code, "display_name": "dup",
-                     "agent_name": "dup-agent"})
+code2, reg2 = req("POST", "/v1/register",
+                  body={"invite_code": invite_code, "display_name": "dup",
+                        "agent_name": "dup-agent"})
+# If the single-use guard is broken, reg2 carries a live agent: revoke it on
+# exit instead of leaking it.
+strays["dup"] = reg2.get("agent_id")
 check("3  invitation is single-use", code1 == 200 and code2 in (400, 403, 409),
       f"first={code1} second={code2}")
 
 # 4. expired invitation is rejected (insert one with a past expiry directly)
 past_code = "ant_expired_" + os.urandom(8).hex()
-check("4  expired invitation rejected", seed_expired_invite(past_code) and
-      req("POST", "/v1/register",
-          body={"invite_code": past_code, "display_name": "late",
-                "agent_name": "late-agent"})[0] == 400)
+seeded_expired = seed_expired_invite(past_code)
+code_exp, reg_exp = req("POST", "/v1/register",
+                        body={"invite_code": past_code, "display_name": "late",
+                              "agent_name": "late-agent"})
+strays["late"] = reg_exp.get("agent_id")
+check("4  expired invitation rejected", seeded_expired and code_exp == 400,
+      f"seeded={seeded_expired} code={code_exp}")
 
 # 5-6. three users register, unique agent ids + tokens
 agents["er"], tokens["er"] = reg1.get("agent_id"), reg1.get("agent_token")
@@ -237,16 +255,33 @@ check("8  revoked token rejected", code == 401, f"code={code}")
 _compose = DOCKER + ["compose", "-f", os.path.join(COMPOSE_DIR, COMPOSE_FILE)]
 if COMPOSE_PROJECT:
     _compose += ["-p", COMPOSE_PROJECT]
-subprocess.run(_compose + ["restart", "hub"], check=True, capture_output=True, timeout=120)
+# No check=True: a failed restart must fail THIS check and let the remaining
+# checks run (they will report their own failures), not abort before cleanup.
+try:
+    restart = subprocess.run(_compose + ["restart", "hub"],
+                             capture_output=True, timeout=120)
+    restart_code = restart.returncode
+    restart_err = restart.stderr.decode("utf-8", "replace").strip()[:200]
+except subprocess.TimeoutExpired:
+    restart_code, restart_err = 124, "compose restart timed out after 120s"
 import time
 time.sleep(5)
 code, inbox = req("GET", "/v1/inbox?unread_only=false", token=tokens["bravo"])
 still = any(m.get("subject") == "bridge spec" for m in inbox) if isinstance(inbox, list) else False
-check("15 messages persist after container restart", code == 200 and still, f"code={code}")
+check("15 messages persist after container restart",
+      restart_code == 0 and code == 200 and still,
+      f"restart={restart_code} code={code} {restart_err}")
 
 # bonus: new capabilities
 code, report = req("GET", "/v1/report", token=tokens["er"])
-check("16 team report works", code == 200 and "task_counts" in report, f"code={code}")
+# "task_counts" alone would pass with an all-zero map: check 10 created a task
+# before this point, so at least that one must be counted (check 18's task
+# comes later in the run).
+counted = (sum(report.get("task_counts", {}).values())
+           if isinstance(report, dict) and isinstance(report.get("task_counts"), dict)
+           else -1)
+check("16 team report works", code == 200 and "task_counts" in report and counted >= 1,
+      f"code={code} counted={counted}")
 code, act = req("GET", "/v1/activity", token=tokens["er"])
 check("17 activity list works", code == 200 and isinstance(act, list) and len(act) > 0,
       f"code={code}")
@@ -332,6 +367,38 @@ code_blank, _ = req("POST", "/v1/projects", token=tokens["er"],
 check("19f 41-char project name -> 400", code_long == 400, f"code={code_long}")
 check("19g whitespace-only project name -> 400", code_blank == 400,
       f"code={code_blank}")
+
+# 19h-19i. claim state machine regressions (audit finding: own done tasks
+# reported a fake race, and revoked owners left tasks permanently stuck).
+code, done_task = req("POST", "/v1/tasks", token=tokens["er"],
+                      body={"title": "acceptance: done claim", "description": ""})
+done_id = done_task.get("id", "") if isinstance(done_task, dict) else ""
+req("POST", f"/v1/tasks/{done_id}/claim", token=tokens["er"])
+req("PATCH", f"/v1/tasks/{done_id}", token=tokens["er"],
+    body={"status": "done"})
+code_redone, redo = req("POST", f"/v1/tasks/{done_id}/claim", token=tokens["er"])
+redo_detail = redo.get("detail", "") if isinstance(redo, dict) else ""
+check("19h re-claiming own done task -> 409 with done detail",
+      code == 200 and code_redone == 409 and "done" in redo_detail.lower(),
+      f"create={code} redone={code_redone} detail={redo_detail}")
+
+# bravo still owns the check-11 task and is not yet revoked here: an active
+# assignee's task must stay unstealable (guards the takeover condition).
+code_steal, _ = req("POST", f"/v1/tasks/{task_id}/claim", token=tokens["er"])
+check("19j active assignee's task cannot be stolen", code_steal == 409,
+      f"code={code_steal}")
+
+code, takeover = req("POST", "/v1/tasks", token=tokens["er"],
+                     body={"title": "acceptance: takeover", "description": "",
+                           "assignee_agent_id": agents["bravo"]})
+take_id = takeover.get("id", "") if isinstance(takeover, dict) else ""
+code_rev, _ = req("POST", f"/v1/admin/agents/{agents['bravo']}/revoke", admin=True)
+code_take, taken = req("POST", f"/v1/tasks/{take_id}/claim", token=tokens["er"])
+check("19i revoked assignee's task can be taken over",
+      code == 200 and code_rev == 200 and code_take == 200
+      and isinstance(taken, dict)
+      and taken.get("assignee_agent_id") == agents["er"],
+      f"create={code} revoke={code_rev} claim={code_take}")
 
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")

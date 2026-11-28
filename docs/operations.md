@@ -190,26 +190,39 @@ SQLite backup API inside the container, safe under WAL, writing to `/data` (the
 only writable path) and copied out afterwards:
 
 ```bash
-sudo docker exec anthill-hub python -c "import sqlite3; s=sqlite3.connect('/data/hub.sqlite3'); d=sqlite3.connect('/data/hub.online-backup.sqlite3'); s.backup(d); d.close(); s.close()"
+sudo docker exec -u 10001 anthill-hub python -c "import sqlite3; s=sqlite3.connect('/data/hub.sqlite3'); d=sqlite3.connect('/data/hub.online-backup.sqlite3'); s.backup(d); d.close(); s.close()"
 sudo docker cp anthill-hub:/data/hub.online-backup.sqlite3 \
   /opt/anthill/backups/hub-data-$(date +%F).sqlite3
-sudo docker exec anthill-hub rm /data/hub.online-backup.sqlite3
+sudo docker exec -u 10001 anthill-hub rm /data/hub.online-backup.sqlite3
 sudo chmod 600 /opt/anthill/backups/*
 ```
 
+Keep `-u 10001` on every `docker exec` that touches the database: `docker
+exec` defaults to root, and a root-owned `-wal`/`-shm` file is unwritable for
+the app user (uid 10001), which bricks the container — same reason as the
+`-u 10001` note in `docs/deployment.md` ("First administrator").
+
 Offline gives a tarball of `/data`; online gives one `.sqlite3` file.
 
-### Schedule (TODO, not installed)
+### Schedule (script installed, schedule not)
 
-Nothing runs automatically yet. Suggested: nightly 04:00, keep 14 days.
+`bin/backup` **exists** (in the repo and, after deployment, at
+`/opt/anthill/bin/backup`). It runs the online backup API inside the container
+(no stop, no downtime), copies the result out to `backups/`, gzips it as
+`hub-YYYYMMDD-HHMM.sqlite3.gz`, and keeps the last 14 files. It is written to
+be scheduled as-is; nothing enables it for you. Either add a cron line:
 
 ```cron
-# /etc/cron.d/anthill-backup  (suggested; write the script first)
+# /etc/cron.d/anthill-backup
 0 4 * * * root /opt/anthill/bin/backup >> /var/log/anthill-backup.log 2>&1
 ```
 
-`bin/backup` does not exist; it would wrap the offline block plus retention
-(`find /opt/anthill/backups -name 'hub-data-*' -mtime +14 -delete`). Until then,
+or a systemd timer (the script header assumes `anthill-backup.timer`, nightly
+04:15 UTC, `Persistent=true`) pointing `ExecStart` at the same path. Check the
+first run by hand (`sudo /opt/anthill/bin/backup`) and `ls -l backups/` after
+it: the retention step deletes everything older than the 14 newest files.
+Its `docker exec` calls should carry `-u 10001` like the manual block above, so
+no root-owned side file is left in `/data`. Until one of those is installed,
 backups are manual.
 
 ### Restore drill
@@ -235,7 +248,7 @@ cd /opt/anthill && sudo ANTHILL_URL=http://127.0.0.1:8787 \
   ADMIN_KEY="$(sudo grep '^ADMIN_KEY=' .env | cut -d= -f2-)" python3 tests/acceptance.py
 ```
 
-Pass criterion: `28/28 checks passed` (`429` means a manual registration in the
+Pass criterion: `31/31 checks passed` (`429` means a manual registration in the
 last minute — wait 60 s, re-run). The drill leaves test rows behind; re-extract
 the pre-restore tarball if that matters.
 

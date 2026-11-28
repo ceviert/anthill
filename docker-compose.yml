@@ -8,7 +8,6 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_PATH: /data/hub.sqlite3
       SESSION_SECRET: ${SESSION_SECRET}
     ports:
       - "127.0.0.1:8787:8000"

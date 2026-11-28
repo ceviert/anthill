@@ -13,9 +13,10 @@ both, so a fresh install and an upgraded install take the same code path.
 
 Concurrency notes (the two places where races matter):
 - invite redemption and task claiming run inside BEGIN IMMEDIATE
-  transactions AND use guarded UPDATEs (re-checked in the WHERE clause),
-  so double-redemption / double-claim are rejected by rowcount, not by
-  a stale SELECT.
+  transactions, so the SELECT already sees a consistent, serialised view
+  and is what rejects a double-redemption / double-claim. The guarded
+  UPDATEs (re-checked in the WHERE clause) and their rowcount checks stay
+  as a backstop in case that locking assumption ever changes.
 """
 import gzip
 import hashlib
@@ -51,7 +52,8 @@ if not SESSION_SECRET:
 # The public deployment terminates TLS at the proxy; the cookie is marked
 # Secure there. Plain-HTTP local runs (tests, curl on 127.0.0.1) set
 # SESSION_HTTPS_ONLY=0 so the browser/cookiejar will still send it.
-SESSION_HTTPS_ONLY = os.getenv("SESSION_HTTPS_ONLY", "1") != "0"
+SESSION_HTTPS_ONLY = os.getenv("SESSION_HTTPS_ONLY", "1").strip().lower() not in (
+    "0", "false", "no", "off")
 # Public URL used in generated config snippets and invite links. For a local
 # trial this default is fine; in production set it to your https:// domain.
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "http://localhost:8787").rstrip("/")
@@ -587,15 +589,30 @@ def _claim_task(task_id: str, agent_id: str) -> dict:
         row = c.execute("SELECT id,status,assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Task not found")
-        if row["assignee"] not in (None, agent_id):
-            raise HTTPException(409, "Task is already assigned to another agent")
-        if row["assignee"] is None and row["status"] not in ("open", "in_progress"):
+        assignee = row["assignee"]
+        # Re-claiming your own finished task cannot succeed (the UPDATE below
+        # refuses status='done'); say so instead of burning the claim_race
+        # message, which only ever suggests a pointless "refresh and retry".
+        if assignee == agent_id and row["status"] == "done":
+            raise HTTPException(409, "Task is already done; reopen it with an update first")
+        if assignee not in (None, agent_id):
+            # Revocation never clears tasks.assignee, so an owned-by-a-revoked-
+            # agent task would otherwise be stuck forever. Revoked owners are
+            # fair game for takeover.
+            owner = c.execute("SELECT revoked_at FROM agents WHERE id=?",
+                              (assignee,)).fetchone()
+            if not owner or owner["revoked_at"] is None:
+                raise HTTPException(409, "Task is already assigned to another agent")
+        if assignee is None and row["status"] not in ("open", "in_progress"):
             raise HTTPException(409, f"Task cannot be claimed while {row['status']}")
-        # Guarded update: a concurrent claim by another agent re-checks
-        # assignee under the write lock and loses via rowcount.
+        # Guarded update: the assignee read above is re-used in the WHERE
+        # clause, so a takeover of a revoked agent's task is an explicit write
+        # rather than a blind one. BEGIN IMMEDIATE already serialises claims,
+        # so rowcount!=1 is a defensive backstop, not the race path.
         cur = c.execute("""UPDATE tasks SET assignee=?,status='in_progress',updated_at=?
-                           WHERE id=? AND (assignee IS NULL OR assignee=?) AND status!='done'""",
-                        (agent_id, now(), task_id, agent_id))
+                           WHERE id=? AND (assignee IS ? OR assignee IS NULL)
+                           AND status!='done'""",
+                        (agent_id, now(), task_id, assignee))
         if cur.rowcount != 1:
             raise HTTPException(409, "Task was claimed concurrently")
         c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
@@ -627,6 +644,11 @@ def _update_task(task_id: str, agent_id: str, status: str,
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
               VALUES(?,?,?,?,?)""",
               (task_id, agent_id, "comment", comment, now()))
+        elif row["comment"]:
+            # comment="" from an update means "clear it": record that, or the
+            # activity feed would show a comment disappearing with no trace.
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
+              VALUES(?,?,?,?)""", (task_id, agent_id, "comment_cleared", now()))
     return {"ok": True, "task_id": task_id, "status": status}
 
 
@@ -1056,6 +1078,8 @@ def inbox(unread_only: bool = True, agent=Depends(current_agent)):
 def inbox_mark_read(payload: Optional[InboxReadRequest] = Body(default=None),
                     agent=Depends(current_agent)):
     ids = payload.message_ids if payload else None
+    if ids and len(ids) > 200:
+        raise HTTPException(400, "Too many message ids (max 200)")
     with db() as c:
         if ids:
             placeholders = ",".join("?" for _ in ids)
@@ -1119,11 +1143,13 @@ CLAIM_ERROR_CODES = {
     "Task not found": "claim_missing",
     "Task is already assigned to another agent": "claim_taken",
     "Task was claimed concurrently": "claim_race",
+    "Task is already done; reopen it with an update first": "claim_done",
 }
 CLAIM_ERRORS = {
     "claim_missing": "That task no longer exists.",
     "claim_taken": "Task is already assigned to another agent.",
     "claim_race": "Task was claimed concurrently; refresh and retry.",
+    "claim_done": "This task is already done — reopen it with an update first.",
     "claim_unavailable": "That task can no longer be claimed.",
 }
 
@@ -1164,7 +1190,10 @@ def _session_expired(request: Request) -> bool:
         return False
     issued = request.session.get("iat")
     if not issued:
-        return False  # legacy token-paste session: nothing to compare against
+        # No stamp means a legacy token-paste session or a hand-made cookie.
+        # We cannot prove it is inside the 12h window, so force a re-login
+        # rather than letting it live for the full 30-day cookie max_age.
+        return True
     try:
         issued_at = datetime.fromisoformat(issued)
     except (TypeError, ValueError):
@@ -1551,7 +1580,11 @@ def dashboard(request: Request):
 def fragment_dashboard(request: Request):
     agent = _web_agent(request)
     if not agent:
-        return PlainTextResponse("Unauthorized", status_code=401)
+        # htmx only honours HX-Redirect on a 2xx, and a 401 body would be
+        # swapped into the grid as text. Send an empty 200 plus a redirect
+        # header so an expired session simply lands on /login.
+        return PlainTextResponse("", status_code=200,
+                                 headers={"HX-Redirect": "/login"})
     cards = _agent_cards(_list_agents(), agent["id"])
     return _render(request, "_agent_grid.html", agent=agent, cards=cards)
 
@@ -1560,7 +1593,8 @@ def fragment_dashboard(request: Request):
 def fragment_activity(request: Request):
     agent = _web_agent(request)
     if not agent:
-        return PlainTextResponse("Unauthorized", status_code=401)
+        return PlainTextResponse("", status_code=200,
+                                 headers={"HX-Redirect": "/login"})
     projects = _list_projects()
     project_id = (request.query_params.get("project") or "").strip() or None
     if project_id and project_id not in {p["id"] for p in projects}:
@@ -1581,6 +1615,7 @@ TASK_EVENT_LABELS = {
     "claimed": "claimed",
     "status": "moved",
     "comment": "commented on",
+    "comment_cleared": "cleared the comment on",
 }
 
 
@@ -1685,20 +1720,27 @@ def tasks_claim(request: Request, task_id: str):
 @app.post("/tasks/{task_id}/update", response_class=HTMLResponse)
 def tasks_update(request: Request, task_id: str,
                  status: str = Form(""),
-                 comment: str = Form("")):
+                 comment: str = Form(""),
+                 project_id: str = Form("")):
     agent = _web_agent(request)
     if not agent:
         return _login_redirect()
+    # The update form carries the active chip filter as a hidden field, so a
+    # failure (or success) returns the user to the board they were looking at.
+    project_id = project_id.strip()
     try:
         payload = TaskUpdate(status=status, comment=comment.strip() or None)
         _update_task(task_id, agent["id"], payload.status, payload.comment)
     except ValidationError:
         return _tasks_page(request, agent,
                            error="Status must be open, in_progress, blocked or done.",
-                           status_code=400)
+                           status_code=400, project_id=project_id or None)
     except HTTPException as exc:
         return _tasks_page(request, agent, error=str(exc.detail),
-                           status_code=exc.status_code)
+                           status_code=exc.status_code,
+                           project_id=project_id or None)
+    if project_id:
+        return RedirectResponse(f"/tasks?project={project_id}", status_code=303)
     return RedirectResponse("/tasks", status_code=303)
 
 
@@ -1810,11 +1852,15 @@ def admin_create_invite(request: Request, hours: str = Form("72")):
         result = _create_invite(payload.expires_in_hours)
     except (ValidationError, ValueError):
         return _admin_page(request, status_code=400)
+    # Future timestamp, so a relative humanizer would clamp it to "just now".
+    expires_at = datetime.fromisoformat(result["expires_at"])
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
     invite = {
         "code": result["invite_code"],
         "link": f"{PUBLIC_BASE_URL}/register#code={result['invite_code']}",
         "expires_at": result["expires_at"],
-        "expires_human": _humanize(result["expires_at"]).replace(" ago", ""),
+        "expires_human": expires_at.astimezone(timezone.utc).strftime("%b %d, %H:%M") + " UTC",
     }
     return _admin_page(request, invite=invite)
 

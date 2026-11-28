@@ -1,5 +1,5 @@
 <div id="activity-list" class="activity-list"
-     hx-get="/fragments/activity{% if active_project %}?project={{ active_project }}{% endif %}"
+     hx-get="/fragments/activity{% if active_project %}?project={{ active_project | urlencode }}{% endif %}"
      hx-trigger="every 5s" hx-swap="outerHTML"
      aria-live="polite">
   <ul class="activity-items">

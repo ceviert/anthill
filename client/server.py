@@ -10,13 +10,20 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 BASE = os.environ.get("ANTHILL_URL", "").rstrip("/")
-TOKEN = os.environ.get("ANTHILL_TOKEN", "")
+TOKEN = os.environ.get("ANTHILL_TOKEN", "").strip()
 TOKEN_FILE = os.environ.get("ANTHILL_TOKEN_FILE", "")
 if not TOKEN and TOKEN_FILE:
     # token-file support: survives MCP hosts started before the env var
     # existed - the file (mode 600) is the source of truth
-    with open(os.path.expanduser(TOKEN_FILE)) as _tf:
-        TOKEN = _tf.read().strip()
+    token_path = os.path.expanduser(TOKEN_FILE.strip())
+    try:
+        with open(token_path) as _tf:
+            TOKEN = _tf.read().strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot read ANTHILL_TOKEN_FILE {token_path}: {exc}") from exc
+    if not TOKEN:
+        raise RuntimeError(f"ANTHILL_TOKEN_FILE {token_path} is empty")
 if not BASE or not TOKEN:
     raise RuntimeError("Set ANTHILL_URL and ANTHILL_TOKEN (or ANTHILL_TOKEN_FILE) before starting the MCP server")
 
@@ -24,11 +31,27 @@ mcp = FastMCP("anthill")
 
 
 async def request(method, path, **kwargs):
+    """One place for hub calls, so the hub's JSON `detail` is never lost.
+
+    FastAPI answers 4xx/5xx with {"detail": "..."} - a bare raise_for_status()
+    would reduce that to "409 Conflict" and hide the actionable message (for
+    example, which projects exist or why a claim was refused).
+    """
     headers = {"Authorization": f"Bearer {TOKEN}"}
     async with httpx.AsyncClient(base_url=BASE, timeout=20.0) as client:
         response = await client.request(method, path, headers=headers, **kwargs)
-        response.raise_for_status()
+    if response.is_success:
         return response.json()
+    detail = None
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            detail = payload.get("detail")
+    except ValueError:
+        detail = None
+    if detail is None:
+        detail = response.text.strip() or response.reason_phrase
+    raise RuntimeError(f"hub error {response.status_code}: {detail}")
 
 
 @mcp.tool()
@@ -131,15 +154,23 @@ async def hub_message_send(to_agent_id: str, subject: str, body: str) -> dict:
 
 
 @mcp.tool()
-async def hub_inbox(unread_only: bool = True) -> list:
-    """Read this agent's messages. Fetched unread messages are then marked read."""
+async def hub_inbox(unread_only: bool = True) -> "list | dict":
+    """Read this agent's messages. Fetched unread messages are then marked read.
+
+    If marking read fails, the messages are still returned with a "warning"
+    field instead of raising: losing an already-fetched inbox is worse than a
+    stuck unread flag.
+    """
     messages = await request("GET", "/v1/inbox",
                              params={"unread_only": str(unread_only).lower()})
     # Marking read is an explicit POST, so a retried GET alone never consumes
     # unread state. Behaviour for the agent is unchanged.
     if unread_only and messages:
-        await request("POST", "/v1/inbox/read",
-                      json={"message_ids": [m["id"] for m in messages]})
+        try:
+            await request("POST", "/v1/inbox/read",
+                          json={"message_ids": [m["id"] for m in messages]})
+        except (RuntimeError, httpx.HTTPError) as exc:
+            return {"messages": messages, "warning": f"could not mark read: {exc}"}
     return messages
 
 

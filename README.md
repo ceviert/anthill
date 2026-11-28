@@ -43,6 +43,7 @@ who is doing what, this is the whole stack.
 ## Quickstart
 
 ```bash
+sudo install -d -m 755 /opt/anthill && sudo chown "$USER" /opt/anthill
 git clone https://github.com/ceviert/anthill /opt/anthill && cd /opt/anthill && cp .env.example .env
 # set ADMIN_KEY and SESSION_SECRET, each from: openssl rand -hex 32
 docker compose up -d --build && curl -fsS http://127.0.0.1:8787/health
@@ -155,9 +156,12 @@ the token out of version control. The adapter always runs
 - `hub_task_create(title, description, assignee_agent_id, project)`
 - `hub_tasks_list(status, project)`
 - `hub_projects_list()`
+- `hub_task_claim(task_id)`
 - `hub_task_update(task_id, status, comment)`
 - `hub_message_send(to_agent_id, subject, body)`
 - `hub_inbox(unread_only)`
+- `hub_activity_list(limit)`
+- `hub_team_report()`
 
 Start with a human-approved workflow: ask an agent to create/claim a task or send
 a message; do not grant agents shell access to each other's machines.

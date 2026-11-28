@@ -5,6 +5,6 @@
 <nav class="chips" id="project-chips" aria-label="Project filter">
   <a class="chip{% if not active_project %} chip-active{% endif %}" href="{{ chips_href }}">All</a>
   {% for p in projects %}
-  <a class="chip{% if active_project == p.id %} chip-active{% endif %}" href="{{ chips_href }}?project={{ p.id }}">{{ p.name }}</a>
+  <a class="chip{% if active_project == p.id %} chip-active{% endif %}" href="{{ chips_href }}?project={{ p.id | urlencode }}">{{ p.name }}</a>
   {% endfor %}
 </nav>

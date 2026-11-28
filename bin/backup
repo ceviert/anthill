@@ -8,9 +8,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p backups
 STAMP=$(date +%Y%m%d-%H%M)
-sudo docker exec anthill-hub python -c "import sqlite3; s=sqlite3.connect('/data/hub.sqlite3'); d=sqlite3.connect('/data/backup.sqlite3'); s.backup(d); d.close()"
+sudo docker exec -u 10001 anthill-hub python -c "import sqlite3; s=sqlite3.connect('/data/hub.sqlite3'); d=sqlite3.connect('/data/backup.sqlite3'); s.backup(d); d.close(); s.close()"
 sudo docker cp anthill-hub:/data/backup.sqlite3 "backups/hub-${STAMP}.sqlite3"
-sudo docker exec anthill-hub rm -f /data/backup.sqlite3
+sudo docker exec -u 10001 anthill-hub rm -f /data/backup.sqlite3
 gzip -f "backups/hub-${STAMP}.sqlite3"
 ls -1t backups/hub-*.sqlite3.gz | tail -n +15 | xargs -r rm -f
 echo "backup written: backups/hub-${STAMP}.sqlite3.gz"

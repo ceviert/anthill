@@ -108,35 +108,76 @@ def admin_db(sql):
                         script, DB_PATH, sql]
     else:
         cmd = [sys.executable, "-c", script, DB_PATH, sql]
-    p = subprocess.run(cmd, capture_output=True)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        print("admin_db: docker exec timed out after 120s")
+        return False
     if p.returncode != 0:
         print(p.stderr.decode("utf-8", "replace").strip()[:400])
     return p.returncode == 0
 
 
+def agent_id_for(name):
+    """Resolve an agent's hub id by name through the admin listing.
+
+    The registration endpoints do not always hand back the id (the web form
+    only renders the token), so the id is looked up once, right after the
+    registration, and kept in a module-global for the exit cleanup. An empty
+    string means "not resolved": cleanup then reports it instead of guessing.
+    """
+    if not ADMIN_KEY:
+        return ""
+    req = urllib.request.Request(
+        BASE + "/v1/admin/agents", method="GET",
+        headers={"X-Admin-Key": ADMIN_KEY, "User-Agent": "anthill-auth-smoke/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            listing = json.loads(resp.read() or b"[]")
+    except Exception as exc:
+        print(f"warning: could not resolve the id of agent {name}: {exc}")
+        return ""
+    for candidate in listing if isinstance(listing, list) else []:
+        if candidate.get("name") == name:
+            return candidate.get("id", "")
+    return ""
+
+
 def _cleanup():
     """Best-effort: revoke agents this suite created and drop its invites,
-    so repeated local runs leave no visible residue (CI tears down the volume)."""
+    so repeated local runs leave no visible residue (CI tears down the volume).
+
+    Failures are printed, not swallowed: a silent 404 here once hid the fact
+    that the revoke call never touched the hub (the local row DELETE below
+    masked it). Cleanup still stays non-fatal - it must never mask a test
+    result.
+    """
     try:
-        for key in ("token_a", "token_b"):
-            tok = globals().get(key, "")
-            if not tok:
+        for slot, aid in (("a", globals().get("agent_id_a", "")),
+                          ("b", globals().get("agent_id_b", "")),
+                          ("c", globals().get("agent_id_c", ""))):
+            if not aid:
+                print(f"cleanup: no agent id captured for agent {slot}; "
+                      f"relying on the row DELETE")
                 continue
-            aid = globals().get(key.replace("token", "agent"), "")
-            if aid:
-                try:
-                    req = urllib.request.Request(
-                        BASE + f"/v1/admin/agents/{aid}/revoke", method="POST",
-                        headers={"X-Admin-Key": ADMIN_KEY, "User-Agent": "anthill-auth-smoke/1.0"})
-                    urllib.request.urlopen(req, timeout=10).read()
-                except Exception:
-                    pass
-        for slot in ("a", "b"):
-            admin_db(f"DELETE FROM invites WHERE id='auth-smoke-{slot}'")
-        admin_db("DELETE FROM agents WHERE name IN ('auth-smoke-a','auth-smoke-b','auth-smoke-c')")
-        admin_db("DELETE FROM users WHERE display_name IN ('Auth Smoke A','Auth Smoke B','Auth Smoke C')")
-    except Exception:
-        pass
+            try:
+                req = urllib.request.Request(
+                    BASE + f"/v1/admin/agents/{aid}/revoke", method="POST",
+                    headers={"X-Admin-Key": ADMIN_KEY, "User-Agent": "anthill-auth-smoke/1.0"})
+                urllib.request.urlopen(req, timeout=10).read()
+            except Exception as exc:
+                print(f"cleanup: revoke of agent {slot} ({aid}) failed: {exc}")
+        for slot in ("a", "b", "c"):
+            if not admin_db(f"DELETE FROM invites WHERE id='auth-smoke-{slot}'"):
+                print(f"cleanup: dropping invite auth-smoke-{slot} failed")
+        if not admin_db("DELETE FROM agents WHERE name IN "
+                        "('auth-smoke-a','auth-smoke-b','auth-smoke-c')"):
+            print("cleanup: deleting smoke agent rows failed")
+        if not admin_db("DELETE FROM users WHERE display_name IN "
+                        "('Auth Smoke A','Auth Smoke B','Auth Smoke C')"):
+            print("cleanup: deleting smoke user rows failed")
+    except Exception as exc:
+        print(f"cleanup: unexpected failure: {exc}")
 
 
 atexit.register(_cleanup)
@@ -165,6 +206,10 @@ pass_b = "battery-staple-" + os.urandom(4).hex()
 new_pass_b = "changed-password-" + os.urandom(4).hex()
 agent_a = "auth-smoke-a"
 agent_b = "auth-smoke-b"
+# Filled in at registration time; the exit cleanup revokes by id.
+agent_id_a = ""
+agent_id_b = ""
+agent_id_c = ""
 
 # 1. login page: username/password form, claim link, no token field
 status, body, _, _ = fetch(opener(), "GET", "/login")
@@ -193,6 +238,9 @@ check("4  web registration accepts a username/password",
       status == 200 and token_a.startswith("ant_")
       and user_a in body and "/login" in body,
       f"status={status} token={'yes' if token_a else 'no'}")
+# The success page renders the token but not the id: resolve it once, now,
+# so cleanup can revoke this exact agent through the REST endpoint.
+agent_id_a = agent_id_for(agent_a)
 
 # 3. username + password login reaches the dashboard
 op_a = opener(follow=False)
@@ -242,7 +290,7 @@ for _ in range(4):
 status, body, _, _ = login(opener(), user_a, "still-wrong-" + os.urandom(2).hex())
 locked_body = body
 check("9  five failed logins lock the account",
-      status in (400, 429) and "lock" in locked_body.lower(),
+      status == 429 and "lock" in locked_body.lower(),
       f"status={status} body={locked_body[:120]!r}")
 
 status, body, _, headers = login(opener(), user_a, pass_a)
@@ -255,6 +303,7 @@ check("10 the lock rejects even the correct password",
 status, reg_b = fetch_json(opener(), "POST", "/v1/register", {
     "invite_code": code_b, "display_name": "Auth Smoke B", "agent_name": agent_b})
 token_b = reg_b.get("agent_token", "")
+agent_id_b = reg_b.get("agent_id", "")
 check("11 API registration without credentials still works",
       status == 200 and token_b.startswith("ant_")
       and reg_b.get("username") is None,
@@ -359,6 +408,7 @@ else:
     status, reg_c = fetch_json(opener(), "POST", "/v1/register", {
         "invite_code": code_c, "display_name": "Auth Smoke C",
         "agent_name": agent_c})
+    agent_id_c = reg_c.get("agent_id", "")
     unclaimed_ok = (status == 200 and seeded_c
                     and reg_c.get("agent_token", "").startswith("ant_"))
 

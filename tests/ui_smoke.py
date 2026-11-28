@@ -13,7 +13,9 @@ to send the cookie back). That is the only difference from the deployed setup.
 Seeding an invite needs one write inside the container volume; override the
 docker command with ANTHILL_DOCKER (e.g. "docker") when sudo is unnecessary.
 The container name comes from ANTHILL_CONTAINER (default anthill-hub).
-The seeded invite and the registered agent are cleaned up on exit.
+The seeded invite and the registered agent are cleaned up on exit; the row
+purge that removes the agent/user/task rows is opt-in via ANTHILL_CLEANUP=1
+(the CI job sets it) so a run against a shared hub does not delete real data.
 Exits non-zero if any check fails.
 """
 import atexit
@@ -38,6 +40,12 @@ CONTAINER = os.environ.get("ANTHILL_CONTAINER", "anthill-hub")
 INVITE_ID = "ui-smoke"
 AGENT_NAME = "ui-smoke-agent"
 CREATED_PROJECT = ""
+# SHA-256 of the invite code minted through /admin/invites in check 11, so the
+# cleanup can drop that row too (the panel only shows the code, not the id).
+ADMIN_INVITE_HASH = ""
+# Row purges are opt-in, mirroring tests/acceptance.py: an operator poking a
+# shared hub must not lose other people's tasks and messages. CI sets it.
+CLEANUP = os.environ.get("ANTHILL_CLEANUP", "0").strip() == "1"
 
 results = []
 
@@ -85,13 +93,17 @@ def fetch(op, method, path, data=None):
 def admin_db(sql):
     """One-shot sqlite statement inside the container's volume. SQL is passed
     as argv (no interpolation into python -c); a non-zero exit is reported."""
-    p = subprocess.run(
-        DOCKER + ["exec", CONTAINER, "python", "-c",
-                  "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
-                  "c.execute(sys.argv[2]); c.commit()",
-                  DB_PATH, sql],
-        capture_output=True,
-    )
+    try:
+        p = subprocess.run(
+            DOCKER + ["exec", CONTAINER, "python", "-c",
+                      "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
+                      "c.execute(sys.argv[2]); c.commit()",
+                      DB_PATH, sql],
+            capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        print("admin_db: docker exec timed out after 120s")
+        return False
     return p.returncode == 0
 
 
@@ -127,9 +139,10 @@ def chip_links(html):
 
 
 def cleanup():
-    """Drop what this run created: revoke the smoke agent and delete the seeded
-    invite row. Runs on every exit path (atexit); errors are ignored on purpose
-    so cleanup can never mask a test result."""
+    """Drop what this run created: revoke the smoke agent, delete the invite
+    rows this suite seeded, and - only when ANTHILL_CLEANUP=1 - purge the rows
+    it created. Runs on every exit path (atexit); errors are reported, never
+    raised, so cleanup can never mask a test result."""
     revoked = 0
     if ADMIN_KEY:
         code, listing = admin_json("GET", "/v1/admin/agents")
@@ -140,7 +153,18 @@ def cleanup():
                 code, _ = admin_json("POST", f"/v1/admin/agents/{agent['id']}/revoke")
                 if code == 200:
                     revoked += 1
+    # Our own invite rows go regardless: they are artifacts of this run, not
+    # operator data. Two rows: the one seeded straight into the DB (check 3)
+    # and the one minted through /admin/invites (check 11, tracked by hash).
     dropped = admin_db(f"DELETE FROM invites WHERE id='{INVITE_ID}'")
+    if ADMIN_INVITE_HASH:
+        dropped = admin_db(
+            f"DELETE FROM invites WHERE code_hash='{ADMIN_INVITE_HASH}'") and dropped
+    if not CLEANUP:
+        print(f"\ncleanup: {revoked} agent(s) revoked, invite rows "
+              f"{'dropped' if dropped else 'NOT fully dropped'}, row purge "
+              f"skipped (set ANTHILL_CLEANUP=1 to purge)")
+        return
     clean_sql = [
         "DELETE FROM messages WHERE sender IN (SELECT id FROM agents WHERE name='{a}') OR recipient IN (SELECT id FROM agents WHERE name='{a}')".format(a=AGENT_NAME),
         "DELETE FROM task_events WHERE agent_id IN (SELECT id FROM agents WHERE name='{a}')".format(a=AGENT_NAME),
@@ -151,8 +175,9 @@ def cleanup():
     if CREATED_PROJECT:
         clean_sql.append(f"DELETE FROM projects WHERE name='{CREATED_PROJECT}'")
     purged = all(admin_db(sql) for sql in clean_sql)
-    print(f"\ncleanup: {revoked} agent(s) revoked, seeded invite "
-          f"{'dropped' if dropped else 'NOT dropped'}, rows {'purged' if purged else 'partially purged'}")
+    print(f"\ncleanup: {revoked} agent(s) revoked, invite rows "
+          f"{'dropped' if dropped else 'NOT fully dropped'}, rows "
+          f"{'purged' if purged else 'partially purged'}")
 
 
 atexit.register(cleanup)
@@ -186,10 +211,13 @@ token = match.group(1).strip() if match else ""
 has_prompt = "paste this prompt" in body.lower()
 has_bundle = "client.tar.gz" in body
 has_tool = "hub_agents_list" in body
+# Visible text, not the `id="opencode-config"` element id: the id alone would
+# satisfy a plain substring search even if the snippet block disappeared.
+has_opencode_text = "Manual: OpenCode JSON" in body
 check("4  register success shows token once",
-      status == 200 and token.startswith("ant_") and "opencode" in body
+      status == 200 and token.startswith("ant_") and has_opencode_text
       and has_prompt and has_bundle and has_tool,
-      f"status={status} token={'yes' if token else 'no'} "
+      f"status={status} token={'yes' if token else 'no'} opencode={has_opencode_text} "
       f"prompt={has_prompt} bundle={has_bundle} tool={has_tool}")
 
 # 3. session-protected pages redirect without a cookie
@@ -258,14 +286,26 @@ check("8b task created with the project shows .task-project",
       and "task-project" in mine[0] and project_name in mine[0],
       f"post={status} cards={len(cards)} mine={len(mine)}")
 
+# 8c. The chip filter must exclude unfiled work. Create the unfiled task
+# BEFORE asserting the filtered page: on a fresh database the project task is
+# otherwise the only card, and an ignored filter would still return exactly
+# one matching card. The negative control has to exist first to be meaningful.
+other_title = "ui smoke unfiled task " + os.urandom(4).hex()
+status_other, _, _, _ = fetch(agent_op, "POST", "/tasks", {
+    "title": other_title, "description": "", "assignee_agent_id": "",
+    "project_id": "",
+})
 status_filter, filtered, _, _ = fetch(agent_op, "GET",
                                       f"/tasks?project={project_id}")
 filtered_cards = re.findall(r'<article class="task-card".*?</article>',
                             filtered, re.S)
 check("8c chip filter shows only that project's card",
-      bool(project_id) and status_filter == 200 and len(filtered_cards) == 1
-      and title in filtered_cards[0] and project_name in filtered_cards[0],
-      f"status={status_filter} cards={len(filtered_cards)}")
+      bool(project_id) and status_filter == 200
+      and status_other in (200, 302, 303)
+      and len(filtered_cards) == 1 and title in filtered_cards[0]
+      and project_name in filtered_cards[0] and other_title not in filtered,
+      f"status={status_filter} cards={len(filtered_cards)} "
+      f"unfiled_post={status_other} unfiled_hidden={other_title not in filtered}")
 
 # 8d. a duplicate project name bounces back to the board with an allowlisted
 # code, and the board renders the human sentence rather than echoing the code.
@@ -280,14 +320,10 @@ check("8d duplicate project shows error=exists on the board",
       and "A project with that name already exists" in dup_board,
       f"post={status_dup} location={dup_location!r} board={status_dup_board}")
 
-# 8e. the activity feed honours the same chip filter. A second, unfiled task
-# gives a cheap "must not appear" title; the feed is capped at 100 newest
-# events, so check the filtered page for presence and absence only.
-other_title = "ui smoke unfiled task " + os.urandom(4).hex()
-fetch(agent_op, "POST", "/tasks", {
-    "title": other_title, "description": "", "assignee_agent_id": "",
-    "project_id": "",
-})
+# 8e. the activity feed honours the same chip filter. `other_title` (created
+# unfiled in 8c, and asserted there) gives the cheap "must not appear" title;
+# the feed is capped at 100 newest events, so check the filtered page for
+# presence and absence only.
 status_act, activity, _, _ = fetch(agent_op, "GET",
                                    f"/activity?project={project_id}")
 check("8e activity filter shows only that project's events",
@@ -325,6 +361,11 @@ else:
     status, body, _, _ = fetch(admin_op, "POST", "/admin/invites", {"hours": "24"})
     check("11 invite creation shows the register link",
           status == 200 and "/register#code=" in body, f"status={status}")
+    # Track the code this run minted so cleanup can drop its row: the panel
+    # renders the code once and the DB only keeps the hash.
+    match = re.search(r'id="invite-code">([^<]+)<', body)
+    if match:
+        ADMIN_INVITE_HASH = hashlib.sha256(match.group(1).strip().encode()).hexdigest()
 
 status, _, _, headers = fetch(opener(follow=False), "GET", "/admin")
 check("12 admin panel redirects without admin session",

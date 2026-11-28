@@ -15,7 +15,13 @@ Usage:
 
 It writes one user, one agent and one invite row - the shape a v0 install
 holds - and exits non-zero if the parsed schema or the resulting database does
-not look like v0.
+not look like v0. The parsed SCHEMA must also match the SHA-256 fingerprint
+pinned below, so any edit to the frozen baseline fails instead of quietly
+"upgrading" something that is no longer v0.
+
+Refusing to clobber: seeding unlinks the target file (and its -wal/-shm). If the
+target is named `hub.sqlite3`, the script refuses unless
+ANTHILL_SEED_ALLOW_UNLINK=1 is set - that name is what a live install uses.
 
 The file is left in `journal_mode=DELETE` state, so it is one self-contained
 .sqlite3 with no -wal/-shm side files: the CI job copies exactly one file into
@@ -35,6 +41,15 @@ LEGACY_INVITE_ID = "333333333333333333333333"
 LEGACY_TOKEN = "ant_v0_legacy_agent_token_for_upgrade_test"
 LEGACY_INVITE_CODE = "ant_v0_legacy_invite_code_for_upgrade_test"
 LEGACY_CREATED_AT = "2026-01-01T00:00:00+00:00"
+
+# SHA-256 of the frozen v0 SCHEMA body (the text between the triple quotes).
+# The marker checks below only prove a few strings are present or absent; a
+# schema drift elsewhere (a new column, a new table such as `projects`) would
+# slip through. The fingerprint makes any edit to the frozen baseline fail the
+# job loudly: that is the point. Recomputing it to "fix" a red job means the
+# baseline moved, and the upgrade test no longer tests v0.
+V0_SCHEMA_SHA256 = "67245b8242f2c42a3625ad7597bc5c234a07eca2866cf1e4082e0b0f2502cd2d"
+
 
 
 def sha256_hex(value):
@@ -63,12 +78,33 @@ def load_v0_schema(app_py):
     if "ALTER TABLE" in body or "password_hash" in body or "user_version" in body:
         raise SystemExit(
             "parsed SCHEMA already contains post-v0 changes; refusing to seed")
+    # v0 has no project labels: the table arrives with the v2 migration.
+    if "projects" in body:
+        raise SystemExit(
+            "parsed SCHEMA mentions 'projects'; that is a post-v0 change")
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    if digest != V0_SCHEMA_SHA256:
+        raise SystemExit(
+            "parsed SCHEMA fingerprint changed: %s != frozen v0 %s\n"
+            "The v0 baseline in server/app.py was edited. If that was "
+            "intentional, the upgrade job can no longer claim it starts from "
+            "v0; review the frozen SCHEMA and update V0_SCHEMA_SHA256 in this "
+            "script together with the migration test." % (digest, V0_SCHEMA_SHA256))
     return body
 
 
 def seed(db_path, schema):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     # Start from nothing: a leftover file (or its WAL) would poison the test.
+    # Except for the real hub database: unlinking `hub.sqlite3` inside a live
+    # volume destroys the install, so that name needs an explicit opt-in.
+    if (db_path.exists() and db_path.name == "hub.sqlite3"
+            and os.environ.get("ANTHILL_SEED_ALLOW_UNLINK", "") != "1"):
+        raise SystemExit(
+            "refusing to overwrite %s: it is named like the live hub database.\n"
+            "This script is destructive by design and only meant for a CI "
+            "scratch directory. Set ANTHILL_SEED_ALLOW_UNLINK=1 if you really "
+            "want to replace it." % db_path)
     for path in (db_path, pathlib.Path(str(db_path) + "-wal"),
                  pathlib.Path(str(db_path) + "-shm")):
         if path.exists():
