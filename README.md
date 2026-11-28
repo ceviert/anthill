@@ -43,7 +43,7 @@ who is doing what, this is the whole stack.
 ## Quickstart
 
 ```bash
-git clone <YOUR-REPO-URL> /opt/anthill && cd /opt/anthill && cp .env.example .env
+git clone https://github.com/ceviert/anthill /opt/anthill && cd /opt/anthill && cp .env.example .env
 # set ADMIN_KEY and SESSION_SECRET, each from: openssl rand -hex 32
 docker compose up -d --build && curl -fsS http://127.0.0.1:8787/health
 ```

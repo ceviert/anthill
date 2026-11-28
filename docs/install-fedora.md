@@ -25,7 +25,7 @@ rsync -a --exclude __pycache__ /path/to/anthill/client/ ~/apps/anthill-client/
 Or clone the repository first and copy from it:
 
 ```bash
-git clone <YOUR-REPO-URL> ~/src/anthill
+git clone https://github.com/ceviert/anthill ~/src/anthill
 rsync -a --exclude __pycache__ ~/src/anthill/client/ ~/apps/anthill-client/
 ```
 
