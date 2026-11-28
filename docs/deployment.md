@@ -13,7 +13,7 @@ needs DNS and a TLS proxy (next section); until then only `127.0.0.1` is bound.
 
    ```bash
    sudo install -d -m 755 /opt/anthill && sudo chown "$USER":"$USER" /opt/anthill
-   git clone <YOUR-REPO-URL> /opt/anthill      # or copy server/ tests/ bin/ docker-compose.yml .env.example
+   git clone https://github.com/ceviert/anthill /opt/anthill      # or copy server/ tests/ bin/ docker-compose.yml .env.example
    cd /opt/anthill && cp .env.example .env
    sed -i "s|^ADMIN_KEY=.*|ADMIN_KEY=$(openssl rand -hex 32)|" .env
    sed -i "s|^SESSION_SECRET=.*|SESSION_SECRET=$(openssl rand -hex 32)|" .env
