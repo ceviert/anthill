@@ -195,7 +195,7 @@ curl -fsS http://127.0.0.1:8787/health
 Acceptance suite (stdlib only; restarts the container and writes test rows). With
 `ANTHILL_CLEANUP=1` it removes exactly its own rows on exit — agents, the user
 rows behind them, their tasks/messages/events and its projects — and never touches
-other agents' data. Expect `31/31 checks passed`; a
+other agents' data. Expect `33/33 checks passed`; a
 registration in the previous minute can turn a check into `429` (10/min in-app
 throttle, `direct` bucket locally), so wait 60 s. Run the 422 probe at most twice.
 

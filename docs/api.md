@@ -153,8 +153,13 @@ tool error rather than an empty result.
 2.0, stateless (no session id, no SSE stream; `GET` and `DELETE` return 405).
 Authenticate every request with `Authorization: Bearer <agent token>` — the
 endpoint resolves the same agent as the REST API and applies the same rules.
-Tool refusals are returned as MCP results with `"isError": true`; protocol
-mistakes (unknown method/tool, bad params) are JSON-RPC errors. Supported
-protocol versions: `2025-06-18`, `2025-03-26`, `2024-11-05`; the client's
-requested version is echoed when supported. `MCP-Protocol-Version` request
-headers outside that set are rejected with 400.
+
+- Tool refusals come back as MCP results with `"isError": true` and text
+  `hub error <status>: <detail>`; protocol mistakes (unknown method/tool,
+  bad params, non-object `arguments`) are JSON-RPC errors.
+- Invalid request objects, empty batches and batches over **50 messages**
+  return a JSON-RPC error envelope (`-32600`); malformed JSON is `-32700`.
+- Any date-shaped protocol revision from `2024-11-05` on is accepted;
+  `initialize` echoes the requested version when it qualifies, otherwise the
+  newest supported (`2025-06-18`). A malformed or pre-`2024-11-05`
+  `MCP-Protocol-Version` header is rejected with 400.

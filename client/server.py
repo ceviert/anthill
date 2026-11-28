@@ -5,6 +5,7 @@ Codex, Claude Desktop, Cursor, ...) can load it. The agent's private token
 comes from the environment, never from a config file that gets committed.
 """
 import os
+from typing import Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -140,10 +141,16 @@ async def hub_task_claim(task_id: str) -> dict:
 
 
 @mcp.tool()
-async def hub_task_update(task_id: str, status: str, comment: str = "") -> dict:
-    """Update a task created by or assigned to this agent."""
-    return await request("PATCH", f"/v1/tasks/{task_id}",
-                         json={"status": status, "comment": comment or None})
+async def hub_task_update(task_id: str, status: str,
+                          comment: Optional[str] = None) -> dict:
+    """Update a task created by or assigned to this agent.
+
+    Omit `comment` to leave the stored comment untouched; send "" to clear it.
+    """
+    body = {"status": status}
+    if comment is not None:
+        body["comment"] = comment
+    return await request("PATCH", f"/v1/tasks/{task_id}", json=body)
 
 
 @mcp.tool()

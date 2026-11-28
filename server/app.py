@@ -39,6 +39,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.sessions import SessionMiddleware
 
 DB = os.getenv("DATABASE_PATH", "/data/hub.sqlite3")
@@ -529,6 +530,9 @@ def _project_name(con: sqlite3.Connection, project_id: str) -> Optional[str]:
 def _create_task(agent_id: str, title: str, description: str,
                  assignee_agent_id: Optional[str],
                  project_id: Optional[str] = None) -> dict:
+    # "" from a REST caller must mean "unassigned", not the literal assignee
+    # "" (which no agent owns and which would make the task unclaimable).
+    assignee_agent_id = (assignee_agent_id or "").strip() or None
     project_id = (project_id or "").strip() or None
     task_id = secrets.token_hex(12)
     with db(immediate=True) as c:
@@ -1141,6 +1145,21 @@ def revoke_agent(agent_id: str):
 
 MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_SERVER_NAME = "anthill"
+MCP_MIN_VERSION = MCP_PROTOCOL_VERSIONS[-1]  # 2024-11-05
+MCP_MAX_BATCH = 50
+_MCP_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _mcp_version_ok(version: str) -> bool:
+    """Accept date-shaped revisions from 2024-11-05 on. This surface has no
+    version-specific behaviour, so rejecting an unseen-but-newer revision
+    would break clients the day the spec moves without buying any safety."""
+    return bool(_MCP_VERSION_RE.match(version or "")) and version >= MCP_MIN_VERSION
+
+
+def _mcp_error_envelope(code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": None,
+            "error": {"code": code, "message": message}}
 
 MCP_TOOLS = [
     {
@@ -1151,7 +1170,7 @@ MCP_TOOLS = [
             "properties": {
                 "status": {"type": "string", "enum": ["working", "idle", "blocked"],
                            "default": "working"},
-                "current_task": {"type": "string", "default": ""},
+                "current_task": {"type": "string"},
             },
         },
     },
@@ -1279,8 +1298,12 @@ def _mcp_tool_result(value) -> dict:
     }
 
 
-def _mcp_project_id(name: str) -> Optional[str]:
-    wanted = (name or "").strip()
+def _mcp_project_id(name) -> Optional[str]:
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise _McpError(-32602, "project must be a string")
+    wanted = name.strip()
     if not wanted:
         return None
     projects = _list_projects()
@@ -1290,6 +1313,24 @@ def _mcp_project_id(name: str) -> Optional[str]:
     available = ", ".join(sorted(p.get("name", "") for p in projects)) \
         or "(no projects defined yet)"
     raise _ToolFailure(f"Unknown project {wanted!r}. Available projects: {available}")
+
+
+def _mcp_task_id(args: dict) -> str:
+    task_id = args.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise _McpError(-32602, "task_id must be a non-empty string")
+    return task_id
+
+
+def _mcp_comment_arg(args: dict) -> Optional[str]:
+    """Absent -> None (leave the stored comment); explicit "" -> clear it,
+    exactly like PATCH /v1/tasks/{id}."""
+    if "comment" not in args:
+        return None
+    comment = args["comment"]
+    if comment is not None and not isinstance(comment, str):
+        raise _McpError(-32602, "comment must be a string")
+    return comment
 
 
 def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
@@ -1309,31 +1350,32 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
             return _mcp_tool_result(_list_projects())
 
         if name == "hub_task_create":
-            project_id = _mcp_project_id(args.get("project", ""))
+            # pydantic first (REST validates the body before touching the DB),
+            # then the project NAME is resolved.
             payload = TaskCreate(
                 title=args.get("title"),
                 description=args.get("description") or "",
                 assignee_agent_id=args.get("assignee_agent_id") or None,
-                project_id=project_id,
             )
+            project_id = _mcp_project_id(args.get("project"))
             return _mcp_tool_result(_create_task(
                 agent["id"], payload.title, payload.description,
-                payload.assignee_agent_id, payload.project_id))
+                payload.assignee_agent_id, project_id))
 
         if name == "hub_tasks_list":
-            project_id = _mcp_project_id(args.get("project", ""))
+            project_id = _mcp_project_id(args.get("project"))
             return _mcp_tool_result(
                 _list_tasks(args.get("status") or None, project_id))
 
         if name == "hub_task_claim":
             return _mcp_tool_result(
-                _claim_task(str(args.get("task_id", "")), agent["id"]))
+                _claim_task(_mcp_task_id(args), agent["id"]))
 
         if name == "hub_task_update":
             payload = TaskUpdate(status=args.get("status"),
-                                 comment=args.get("comment") or None)
+                                 comment=_mcp_comment_arg(args))
             return _mcp_tool_result(_update_task(
-                str(args.get("task_id", "")), agent["id"],
+                _mcp_task_id(args), agent["id"],
                 payload.status, payload.comment))
 
         if name == "hub_message_send":
@@ -1353,10 +1395,12 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
             if unread and messages:
                 try:
                     _mark_read(agent["id"], [m["id"] for m in messages])
-                except HTTPException as exc:
+                except (HTTPException, sqlite3.Error) as exc:
+                    detail = (exc.detail if isinstance(exc, HTTPException)
+                              else str(exc))
                     return _mcp_tool_result(
                         {"messages": messages,
-                         "warning": f"could not mark read: {exc.detail}"})
+                         "warning": f"could not mark read: {detail}"})
             return _mcp_tool_result(messages)
 
         if name == "hub_activity_list":
@@ -1378,22 +1422,26 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
         raise _McpError(-32602,
                         f"invalid arguments: {first.get('msg', 'validation failed')}")
     except HTTPException as exc:
-        return {"content": [{"type": "text", "text": str(exc.detail)}], "isError": True}
+        return {"content": [{"type": "text",
+                             "text": f"hub error {exc.status_code}: {exc.detail}"}],
+                "isError": True}
 
 
 def _mcp_handle(agent: dict, message):
-    """One JSON-RPC message -> response dict, or None for notifications."""
+    """One JSON-RPC message -> response dict, or None for valid notifications."""
+    if not isinstance(message, dict):
+        return _mcp_error_envelope(-32600, "Invalid Request")
+    method = message.get("method")
+    if not isinstance(method, str):
+        return {"jsonrpc": "2.0", "id": message.get("id"),
+                "error": {"code": -32600, "message": "Invalid Request"}}
+    has_id = "id" in message
     try:
-        if not isinstance(message, dict):
-            raise _McpError(-32600, "invalid request")
-        method = message.get("method")
-        if not isinstance(method, str):
-            raise _McpError(-32600, "invalid request")
-        has_id = "id" in message
         if method == "initialize":
             params = message.get("params") or {}
             requested = params.get("protocolVersion") if isinstance(params, dict) else None
-            protocol = (requested if requested in MCP_PROTOCOL_VERSIONS
+            protocol = (requested if isinstance(requested, str)
+                        and _mcp_version_ok(requested)
                         else MCP_PROTOCOL_VERSIONS[0])
             result = {
                 "protocolVersion": protocol,
@@ -1415,42 +1463,59 @@ def _mcp_handle(agent: dict, message):
             if not isinstance(tool_name, str) or not any(
                     t["name"] == tool_name for t in MCP_TOOLS):
                 raise _McpError(-32602, f"Unknown tool {tool_name!r}")
-            result = _mcp_dispatch_tool(agent, tool_name,
-                                        params.get("arguments") or {})
+            arguments = params.get("arguments")
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise _McpError(-32602, "arguments must be an object")
+            result = _mcp_dispatch_tool(agent, tool_name, arguments)
         else:
             raise _McpError(-32601, f"Method not found: {method}")
     except _McpError as exc:
-        if isinstance(message, dict) and "id" in message:
-            return {"jsonrpc": "2.0", "id": message.get("id"),
-                    "error": {"code": exc.code, "message": exc.message}}
-        return None
+        if not has_id:
+            return None
+        return {"jsonrpc": "2.0", "id": message.get("id"),
+                "error": {"code": exc.code, "message": exc.message}}
     if not has_id:
         return None
     return {"jsonrpc": "2.0", "id": message.get("id"), "result": result}
 
 
+def _mcp_handle_batch(agent: dict, messages: list):
+    return [r for r in (_mcp_handle(agent, msg) for msg in messages)
+            if r is not None]
+
+
 @app.post("/mcp")
 async def mcp_post(request: Request, agent=Depends(current_agent)):
-    """MCP Streamable HTTP, stateless: JSON-RPC over POST, JSON responses."""
+    """MCP Streamable HTTP, stateless: JSON-RPC over POST, JSON responses.
+
+    The body is read on the event loop; all parsing/dispatch runs in the
+    threadpool because the tool helpers do synchronous SQLite work (a
+    BEGIN IMMEDIATE can wait up to 10 s), and this is a single-worker app.
+    """
     header_version = request.headers.get("mcp-protocol-version")
-    if header_version and header_version not in MCP_PROTOCOL_VERSIONS:
+    if header_version and not _mcp_version_ok(header_version):
         raise HTTPException(400, f"Unsupported MCP-Protocol-Version {header_version}")
     try:
         payload = await request.json()
     except ValueError:
-        return JSONResponse(
-            {"jsonrpc": "2.0", "id": None,
-             "error": {"code": -32700, "message": "Parse error"}},
-            status_code=400)
+        return JSONResponse(_mcp_error_envelope(-32700, "Parse error"),
+                            status_code=400)
     if isinstance(payload, list):
         if not payload:
-            raise HTTPException(400, "Empty batch")
-        responses = [r for r in (_mcp_handle(agent, msg) for msg in payload)
-                     if r is not None]
+            return JSONResponse(_mcp_error_envelope(-32600, "Empty batch"),
+                                status_code=400)
+        if len(payload) > MCP_MAX_BATCH:
+            return JSONResponse(
+                _mcp_error_envelope(
+                    -32600, f"Batch too large (max {MCP_MAX_BATCH})"),
+                status_code=400)
+        responses = await run_in_threadpool(_mcp_handle_batch, agent, payload)
         if not responses:
             return Response(status_code=202)
         return JSONResponse(responses)
-    response = _mcp_handle(agent, payload)
+    response = await run_in_threadpool(_mcp_handle, agent, payload)
     if response is None:
         return Response(status_code=202)
     return JSONResponse(response)

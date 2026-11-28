@@ -466,6 +466,39 @@ check("19i revoked assignee's task can be taken over",
       and taken.get("assignee_agent_id") == agents["er"],
       f"create={code} revoke={code_rev} claim={code_take}")
 
+# 20-21. Route-level coverage for the two thin wrappers the MCP endpoint
+# shares (_heartbeat, _mark_read); they had no direct test before.
+code, hb = req("POST", "/v1/heartbeat", token=tokens["er"],
+               body={"status": "working", "current_task": "acceptance heartbeat"})
+code_list, agents_now = req("GET", "/v1/agents", token=tokens["er"])
+me = (next((a for a in agents_now if a.get("id") == agents["er"]), None)
+      if isinstance(agents_now, list) else None)
+check("20 heartbeat route updates presence",
+      code == 200 and isinstance(hb, dict) and hb.get("ok") is True
+      and me is not None and me.get("status") == "working"
+      and me.get("current_task") == "acceptance heartbeat",
+      f"code={code} agent={me}")
+
+code_send, self_msg = req("POST", "/v1/messages", token=tokens["er"],
+                          body={"to_agent_id": agents["er"],
+                                "subject": "acceptance: read marking",
+                                "body": "self-addressed"})
+self_msg_id = self_msg.get("id", "") if isinstance(self_msg, dict) else ""
+code_before, before = req("GET", "/v1/inbox", token=tokens["er"])
+ids_before = ({m.get("id") for m in before}
+              if isinstance(before, list) else set())
+code_mark, marked = req("POST", "/v1/inbox/read", token=tokens["er"],
+                        body={"message_ids": [self_msg_id]})
+code_after, after = req("GET", "/v1/inbox", token=tokens["er"])
+ids_after = ({m.get("id") for m in after} if isinstance(after, list) else set())
+check("21 inbox read-marking removes the message from unread",
+      code_send == 200 and self_msg_id in ids_before
+      and code_mark == 200 and isinstance(marked, dict)
+      and marked.get("marked", 0) >= 1
+      and self_msg_id not in ids_after,
+      f"send={code_send} before={self_msg_id in ids_before} "
+      f"mark={code_mark} after={self_msg_id in ids_after}")
+
 failed = [n for n, ok, _ in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
 sys.exit(1 if failed else 0)
