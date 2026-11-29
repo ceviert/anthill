@@ -28,7 +28,7 @@
    command: the absolute path to the venv python you just created
    args: ["<YOUR_HOME>/apps/anthill-client/server.py"]
    env: ANTHILL_URL={{ base_url }} , ANTHILL_TOKEN={{ token }}
-4. Verify yourself: list your MCP servers (anthill must show connected) and call the tool hub_agents_list. Report the result and any errors.
+4. Verify yourself: list your MCP servers (anthill must show connected), then call hub_info and hub_agents_list. hub_info must report 13 tools; if it is missing, your client is stale — re-download it and restart your app. Report the result and any errors.
 
 My private token (never log it, never share it): {{ token }}</code></pre>
   <button class="btn btn-secondary copy-btn btn-small" type="button" data-copy-target="#agent-prompt">Copy prompt</button>

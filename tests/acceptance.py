@@ -377,12 +377,22 @@ t2_id = t2.get("id", "") if isinstance(t2, dict) else ""
 if t2_id:
     req("PATCH", f"/v1/tasks/{t2_id}", token=tokens["er"],
         body={"status": "in_progress", "comment": "keep me"})
+    # A status-only patch must neither wipe the comment nor log a fake
+    # comment_cleared event (comment=None means "leave it").
+    req("PATCH", f"/v1/tasks/{t2_id}", token=tokens["er"],
+        body={"status": "blocked"})
 code_list, tl = req("GET", "/v1/tasks", token=tokens["er"])
 row = (next((t for t in tl if t.get("id") == t2_id), None)
        if isinstance(tl, list) and t2_id else None)
-check("18 status-only patch keeps comment",
-      bool(t2_id) and row is not None and row.get("comment") == "keep me",
-      f"create={code} row={row}")
+code_act, act = req("GET", "/v1/activity?limit=100", token=tokens["er"])
+spurious = ([e for e in act
+             if e.get("task_title") == "acceptance: comment keeper"
+             and e.get("kind") == "comment_cleared"]
+            if isinstance(act, list) else None)
+check("18 status-only patch keeps comment, no fake clear event",
+      bool(t2_id) and row is not None and row.get("comment") == "keep me"
+      and code_act == 200 and spurious == [],
+      f"create={code} row={row} spurious={spurious}")
 
 # 18b-18g. Phase 4: task leases, pagination, broadcast, token rotation and the
 # admin audit log. The agents registered above are reused (no extra
@@ -524,6 +534,34 @@ rotate_rows = admin_db_value(
     f"WHERE action='agent.rotate' AND target='{agents['bravo']}'")
 check("18g rotation is recorded in admin_audit",
       rotate_rows is not None and rotate_rows >= 1, f"rows={rotate_rows}")
+
+# 18h. Relabel an existing task: PATCH accepts project_id alone, returns the
+# name, and an explicit null unfiles it. (Friction found in the usage sprint:
+# creation-only labels left every pre-existing task unfiled forever.)
+relabel_name = "acceptance-relabel-" + os.urandom(3).hex()
+code_rp, relabel_project = req("POST", "/v1/projects", token=tokens["er"],
+                               body={"name": relabel_name})
+relabel_pid = (relabel_project.get("id")
+               if isinstance(relabel_project, dict) else None)
+if relabel_pid:
+    projects_created.append(relabel_pid)
+code_rt, relabel_task = req("POST", "/v1/tasks", token=tokens["er"],
+                            body={"title": "acceptance: relabel",
+                                  "description": ""})
+relabel_tid = (relabel_task.get("id")
+               if isinstance(relabel_task, dict) else "")
+code_set, set_body = req("PATCH", f"/v1/tasks/{relabel_tid}",
+                         token=tokens["er"], body={"project_id": relabel_pid})
+code_clear, clear_body = req("PATCH", f"/v1/tasks/{relabel_tid}",
+                             token=tokens["er"], body={"project_id": None})
+check("18h existing task can be relabelled and unfiled",
+      bool(relabel_pid) and code_rt == 200 and code_set == 200
+      and isinstance(set_body, dict)
+      and set_body.get("project_id") == relabel_pid
+      and set_body.get("project_name") == relabel_name
+      and code_clear == 200 and isinstance(clear_body, dict)
+      and clear_body.get("project_id") is None,
+      f"pid={relabel_pid} set={code_set} clear={code_clear}")
 
 # 19a-19c. project labels. A fresh random name keeps the "only its tasks"
 # assertion valid on a hub that already holds other projects, and reuses the

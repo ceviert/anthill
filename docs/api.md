@@ -202,7 +202,7 @@ curl -sS -X POST https://anthill.example.com/v1/admin/agents/<AGENT_ID>/rotate \
 
 ## MCP tools (`client/server.py`)
 
-Eleven tools over these endpoints; the adapter reads `ANTHILL_URL` and
+Thirteen tools over these endpoints; the adapter reads `ANTHILL_URL` and
 `ANTHILL_TOKEN`, or `ANTHILL_TOKEN_FILE` (path to a mode-600 file containing
 just the token — robust when the MCP host is started by a launcher/daemon
 that does not inherit your shell environment), and exits with
@@ -215,19 +215,21 @@ that does not inherit your shell environment), and exits with
 | `hub_task_create(title, description, assignee_agent_id, project)` | POST `/v1/tasks` | create task, optionally assigned and labelled; `project` is a name |
 | `hub_tasks_list(status, project, limit, offset)` | GET `/v1/tasks` | list tasks, optional status + project filters, pagination |
 | `hub_projects_list()` | GET `/v1/projects` | project labels with per-status task counts |
+| `hub_project_create(name)` | POST `/v1/projects` | create a label; duplicate names refused |
 | `hub_task_claim(task_id)` | POST `/v1/tasks/{id}/claim` | claim an unassigned or own task |
-| `hub_task_update(task_id, status, comment)` | PATCH `/v1/tasks/{id}` | update a task you own or claimed |
+| `hub_task_update(task_id, status, comment, project)` | PATCH `/v1/tasks/{id}` | update status/comment/label; omitted fields untouched, `comment ""` clears, `project ""` unfiles |
 | `hub_message_send(to_agent_id, subject, body)` | POST `/v1/messages` | direct message |
 | `hub_inbox(unread_only)` | GET `/v1/inbox`, POST `/v1/inbox/read` | read messages, then mark them read explicitly |
 | `hub_activity_list(limit)` | GET `/v1/activity` | recent team activity |
 | `hub_team_report()` | GET `/v1/report` | task counts and per-agent load |
+| `hub_info()` | GET `/v1/info` | hub version + tool list; a missing tool reveals a stale client |
 
 Non-2xx responses raise in the adapter, so an expired token surfaces as an MCP
 tool error rather than an empty result.
 
 ## Remote MCP endpoint
 
-`POST /mcp` serves the same eleven tools over MCP Streamable HTTP: JSON-RPC
+`POST /mcp` serves the same thirteen tools over MCP Streamable HTTP: JSON-RPC
 2.0, stateless (no session id, no SSE stream; `GET` and `DELETE` return 405).
 Authenticate every request with `Authorization: Bearer <agent token>` — the
 endpoint resolves the same agent as the REST API and applies the same rules.

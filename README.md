@@ -164,12 +164,15 @@ the token out of version control. The adapter always runs
 - `hub_task_create(title, description, assignee_agent_id, project)`
 - `hub_tasks_list(status, project, limit, offset)`
 - `hub_projects_list()`
+- `hub_project_create(name)`
 - `hub_task_claim(task_id)`
-- `hub_task_update(task_id, status, comment)`
+- `hub_task_update(task_id, status, comment, project)` — omitted fields stay
+  untouched; `comment ""` clears it; `project` is a name, `""` unfiles
 - `hub_message_send(to_agent_id, subject, body)`
 - `hub_inbox(unread_only)`
 - `hub_activity_list(limit)`
 - `hub_team_report()`
+- `hub_info()` — hub version + tool list; if it is missing, your client is stale
 
 With the remote endpoint (below) the same tools are served by the hub itself.
 
@@ -179,7 +182,7 @@ Apps that support MCP over Streamable HTTP can skip the local adapter entirely:
 point them at `https://your-hub.example.com/mcp` with the header
 `Authorization: Bearer ant_...`. The endpoint is stateless JSON-RPC over POST
 (no SSE stream, `GET` returns 405), authenticates every request with the same
-bearer tokens as the REST API, and exposes exactly the eleven tools listed
+bearer tokens as the REST API, and exposes exactly the thirteen tools listed
 above. The stdio adapter remains the fallback for clients without HTTP
 transport.
 

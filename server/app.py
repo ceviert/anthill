@@ -698,15 +698,22 @@ def _claim_task(task_id: str, agent_id: str) -> dict:
             "lease_expires_at": lease}
 
 
-def _update_task(task_id: str, agent_id: str, status: str,
-                 comment: Optional[str]) -> dict:
+_UNSET = object()
+
+
+def _update_task(task_id: str, agent_id: str,
+                 status: Optional[str] = None,
+                 comment: Optional[str] = None,
+                 project_id=_UNSET) -> dict:
+    """PATCH semantics: omitted pieces stay untouched. status=None means no
+    status change (and no lease recalculation); project_id=None (or "") unfiles."""
     with db(immediate=True) as c:
         row = c.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Task not found")
         if row["created_by"] != agent_id and row["assignee"] != agent_id:
             raise HTTPException(403, "Only task creator or assignee can update this task")
-        if (row["created_by"] == agent_id
+        if (status is not None and row["created_by"] == agent_id
                 and row["assignee"] not in (None, agent_id)
                 and row["status"] == "in_progress"
                 and status != row["status"]):
@@ -714,33 +721,63 @@ def _update_task(task_id: str, agent_id: str, status: str,
             # the new owner's work; the assignee drives the state now.
             raise HTTPException(
                 403, "Task is in progress by another agent; only the assignee can change its status")
-        # A lease only exists while the task is actively owned. Any move away
-        # from in_progress clears it, so a reopened task is immediately
-        # claimable again.
-        lease = _lease_expiry() if status == "in_progress" and row["assignee"] else None
-        if comment is None:
-            # status-only update: never wipe an existing comment
-            c.execute("UPDATE tasks SET status=?,updated_at=?,lease_expires_at=? WHERE id=?",
-                      (status, now(), lease, task_id))
+
+        new_status = status if status is not None else row["status"]
+        current_project = row["project_id"]
+        project_name = _project_name(c, current_project) if current_project else None
+        new_project = current_project
+        project_changed = False
+        if project_id is not _UNSET:
+            new_project = (project_id or "").strip() or None
+            if new_project:
+                project_name = _project_name(c, new_project)
+                if project_name is None:
+                    raise HTTPException(404, "Project not found")
+            else:
+                project_name = None
+            project_changed = new_project != current_project
+
+        if status is not None:
+            # A lease only exists while the task is actively owned. Any move
+            # away from in_progress clears it, so a reopened task is
+            # immediately claimable again. A status-less patch leaves it be.
+            lease = (_lease_expiry()
+                     if new_status == "in_progress" and row["assignee"] else None)
         else:
-            c.execute("UPDATE tasks SET status=?,comment=?,updated_at=?,lease_expires_at=? "
-                      "WHERE id=?",
-                      (status, comment, now(), lease, task_id))
-        if status != row["status"]:
+            lease = row["lease_expires_at"]
+
+        sets = ["status=?", "updated_at=?", "lease_expires_at=?"]
+        params: list = [new_status, now(), lease]
+        if comment is not None:
+            sets.append("comment=?")
+            params.append(comment)
+        if project_id is not _UNSET:
+            sets.append("project_id=?")
+            params.append(new_project)
+        params.append(task_id)
+        c.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id=?", params)
+
+        if status is not None and new_status != row["status"]:
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
               VALUES(?,?,?,?,?)""",
               (task_id, agent_id, "status",
-               f"{row['status']}->{status}", now()))
+               f"{row['status']}->{new_status}", now()))
         if comment:
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
               VALUES(?,?,?,?,?)""",
               (task_id, agent_id, "comment", comment, now()))
-        elif row["comment"]:
-            # comment="" from an update means "clear it": record that, or the
-            # activity feed would show a comment disappearing with no trace.
+        elif comment == "" and row["comment"]:
+            # comment="" means "clear it": record that, or the activity feed
+            # would show a comment disappearing with no trace. comment=None
+            # means "leave it" and must not log anything.
             c.execute("""INSERT INTO task_events(task_id,agent_id,kind,created_at)
               VALUES(?,?,?,?)""", (task_id, agent_id, "comment_cleared", now()))
-    return {"ok": True, "task_id": task_id, "status": status,
+        if project_changed:
+            c.execute("""INSERT INTO task_events(task_id,agent_id,kind,detail,created_at)
+              VALUES(?,?,?,?,?)""",
+              (task_id, agent_id, "project", project_name or "unfiled", now()))
+    return {"ok": True, "task_id": task_id, "status": new_status,
+            "project_id": new_project, "project_name": project_name,
             "lease_expires_at": lease}
 
 
@@ -1185,8 +1222,12 @@ class ProjectCreate(BaseModel):
 
 
 class TaskUpdate(BaseModel):
-    status: str = Field(pattern="^(open|in_progress|blocked|done)$")
+    # A PATCH may carry any subset: status, comment, project label. Omitted
+    # fields stay untouched; project_id null (or "") unfiles the task.
+    status: Optional[str] = Field(default=None,
+                                  pattern="^(open|in_progress|blocked|done)$")
     comment: Optional[str] = Field(default=None, max_length=2000)
+    project_id: Optional[str] = None
 
 
 class MessageCreate(BaseModel):
@@ -1208,7 +1249,14 @@ class InboxReadRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "anthill", "time": now()}
+    return {"status": "ok", "service": "anthill", "version": app.version,
+            "time": now()}
+
+
+@app.get("/v1/info")
+def info(agent=Depends(current_agent)):
+    """Hub identity + tool list, so an agent can notice a stale local client."""
+    return _hub_info()
 
 
 @app.get("/client.tar.gz")
@@ -1295,7 +1343,15 @@ def claim_task(task_id: str, agent=Depends(current_agent)):
 
 @app.patch("/v1/tasks/{task_id}")
 def update_task(task_id: str, payload: TaskUpdate, agent=Depends(current_agent)):
-    return _update_task(task_id, agent["id"], payload.status, payload.comment)
+    provided = payload.model_fields_set
+    if not provided:
+        raise HTTPException(400, "Nothing to update")
+    return _update_task(
+        task_id, agent["id"],
+        status=payload.status if "status" in provided else None,
+        comment=payload.comment if "comment" in provided else None,
+        project_id=(payload.project_id if "project_id" in provided else _UNSET),
+    )
 
 
 @app.post("/v1/messages")
@@ -1406,6 +1462,16 @@ MCP_TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "hub_project_create",
+        "description": ("Create a project label. Names are unique "
+                        "case-insensitively; an existing name is refused."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    },
+    {
         "name": "hub_task_create",
         "description": ("Create a shared task; optionally assign it and tag it with a "
                         "project. `project` is a project NAME (see hub_projects_list), "
@@ -1450,16 +1516,20 @@ MCP_TOOLS = [
     },
     {
         "name": "hub_task_update",
-        "description": "Update a task created by or assigned to this agent.",
+        "description": ("Update a task created by or assigned to this agent: "
+                        "status, comment ('' clears it) and/or project label "
+                        "('' unfiles it). Omitted fields stay untouched."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string"},
                 "status": {"type": "string",
                            "enum": ["open", "in_progress", "blocked", "done"]},
-                "comment": {"type": "string", "default": ""},
+                "comment": {"type": "string"},
+                "project": {"type": "string",
+                            "description": "Project NAME; '' unfiles the task"},
             },
-            "required": ["task_id", "status"],
+            "required": ["task_id"],
         },
     },
     {
@@ -1498,7 +1568,20 @@ MCP_TOOLS = [
         "description": "Team progress summary: task counts, per-agent load, recent activity.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "hub_info",
+        "description": ("Hub name, version and the full tool list. If this tool "
+                        "is missing, the local stdio client is outdated - update "
+                        "the anthill client and restart the agent app."),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
+
+
+def _hub_info() -> dict:
+    return {"name": MCP_SERVER_NAME, "version": app.version,
+            "tools": [t["name"] for t in MCP_TOOLS],
+            "protocol_versions": list(MCP_PROTOCOL_VERSIONS)}
 
 
 class _McpError(Exception):
@@ -1574,6 +1657,10 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
         if name == "hub_projects_list":
             return _mcp_tool_result(_list_projects())
 
+        if name == "hub_project_create":
+            payload = ProjectCreate(name=args.get("name"))
+            return _mcp_tool_result(_create_project(payload.name))
+
         if name == "hub_task_create":
             # pydantic first (REST validates the body before touching the DB),
             # then the project NAME is resolved.
@@ -1604,11 +1691,20 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
                 _claim_task(_mcp_task_id(args), agent["id"]))
 
         if name == "hub_task_update":
-            payload = TaskUpdate(status=args.get("status"),
-                                 comment=_mcp_comment_arg(args))
+            status = args.get("status")
+            if status is not None and status not in (
+                    "open", "in_progress", "blocked", "done"):
+                raise _McpError(
+                    -32602, "status must be open, in_progress, blocked or done")
+            comment = _mcp_comment_arg(args)
+            project_id = (_mcp_project_id(args.get("project"))
+                          if "project" in args else _UNSET)
+            if status is None and comment is None and project_id is _UNSET:
+                raise _McpError(-32602,
+                                "nothing to update: pass status, comment or project")
             return _mcp_tool_result(_update_task(
                 _mcp_task_id(args), agent["id"],
-                payload.status, payload.comment))
+                status=status, comment=comment, project_id=project_id))
 
         if name == "hub_message_send":
             payload = MessageCreate(
@@ -1643,6 +1739,9 @@ def _mcp_dispatch_tool(agent: dict, name: str, args: dict) -> dict:
 
         if name == "hub_team_report":
             return _mcp_tool_result(_report())
+
+        if name == "hub_info":
+            return _mcp_tool_result(_hub_info())
 
         raise _McpError(-32602, f"Unknown tool {name!r}")
     except _McpError:
@@ -2266,6 +2365,7 @@ TASK_EVENT_LABELS = {
     "status": "moved",
     "comment": "commented on",
     "comment_cleared": "cleared the comment on",
+    "project": "labelled",
 }
 
 

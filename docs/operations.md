@@ -276,7 +276,7 @@ cd /opt/anthill && sudo ANTHILL_URL=http://127.0.0.1:8787 \
   ADMIN_KEY="$(sudo grep '^ADMIN_KEY=' .env | cut -d= -f2-)" python3 tests/acceptance.py
 ```
 
-Pass criterion: `39/39 checks passed` (`429` means a manual registration in the
+Pass criterion: `40/40 checks passed` (`429` means a manual registration in the
 last minute — wait 60 s, re-run). The drill leaves test rows behind; re-extract
 the pre-restore tarball if that matters.
 

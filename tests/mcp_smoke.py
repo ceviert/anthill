@@ -83,11 +83,13 @@ send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 tools = recv(2).get("result", {}).get("tools", [])
 names = {t["name"] for t in tools}
-expected = {"hub_heartbeat", "hub_agents_list", "hub_task_create", "hub_tasks_list",
+expected = {"hub_heartbeat", "hub_agents_list", "hub_projects_list",
+            "hub_project_create", "hub_task_create", "hub_tasks_list",
             "hub_task_claim", "hub_task_update", "hub_message_send", "hub_inbox",
-            "hub_activity_list", "hub_team_report"}
+            "hub_activity_list", "hub_team_report", "hub_info"}
 ok = expected <= names
-print(("PASS" if ok else "FAIL") + f"  tools/list exposes all 10 tools (got {len(names)})")
+print(("PASS" if ok else "FAIL")
+      + f"  tools/list exposes all {len(expected)} tools (got {len(names)})")
 if not ok:
     failures.append("tools/list missing: " + ", ".join(sorted(expected - names)))
 

@@ -108,6 +108,12 @@ async def hub_projects_list() -> list:
 
 
 @mcp.tool()
+async def hub_project_create(name: str) -> dict:
+    """Create a project label; duplicate names are refused (case-insensitive)."""
+    return await request("POST", "/v1/projects", json={"name": name})
+
+
+@mcp.tool()
 async def hub_task_create(title: str, description: str = "",
                           assignee_agent_id: str = "",
                           project: str = "") -> dict:
@@ -153,15 +159,23 @@ async def hub_task_claim(task_id: str) -> dict:
 
 
 @mcp.tool()
-async def hub_task_update(task_id: str, status: str,
-                          comment: Optional[str] = None) -> dict:
+async def hub_task_update(task_id: str, status: Optional[str] = None,
+                          comment: Optional[str] = None,
+                          project: Optional[str] = None) -> dict:
     """Update a task created by or assigned to this agent.
 
-    Omit `comment` to leave the stored comment untouched; send "" to clear it.
+    Omit fields to leave them untouched; comment "" clears it; `project` is a
+    project NAME ("" unfiles the task). At least one field must be given.
     """
-    body = {"status": status}
+    body = {}
+    if status is not None:
+        body["status"] = status
     if comment is not None:
         body["comment"] = comment
+    if project is not None:
+        body["project_id"] = await resolve_project_id(project)
+    if not body:
+        raise RuntimeError("nothing to update: pass status, comment or project")
     return await request("PATCH", f"/v1/tasks/{task_id}", json=body)
 
 
@@ -203,6 +217,16 @@ async def hub_activity_list(limit: int = 50) -> list:
 async def hub_team_report() -> dict:
     """Team progress summary: task counts, per-agent load, recent activity."""
     return await request("GET", "/v1/report")
+
+
+@mcp.tool()
+async def hub_info() -> dict:
+    """Hub name, version and the full tool list.
+
+    If this tool is missing from your client, the local stdio adapter is
+    outdated: re-download it and restart the agent app.
+    """
+    return await request("GET", "/v1/info")
 
 
 if __name__ == "__main__":

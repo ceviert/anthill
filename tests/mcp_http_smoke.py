@@ -98,10 +98,10 @@ code, body, _ = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list",
 tools = body.get("result", {}).get("tools", []) if isinstance(body, dict) else []
 names = {t.get("name") for t in tools}
 expected = {"hub_heartbeat", "hub_agents_list", "hub_projects_list",
-            "hub_task_create", "hub_tasks_list", "hub_task_claim",
-            "hub_task_update", "hub_message_send", "hub_inbox",
-            "hub_activity_list", "hub_team_report"}
-check("5  tools/list exposes 11 tools", code == 200 and names == expected,
+            "hub_project_create", "hub_task_create", "hub_tasks_list",
+            "hub_task_claim", "hub_task_update", "hub_message_send", "hub_inbox",
+            "hub_activity_list", "hub_team_report", "hub_info"}
+check("5  tools/list exposes 13 tools", code == 200 and names == expected,
       f"code={code} missing={sorted(expected - names)} "
       f"extra={sorted(names - expected)}")
 
