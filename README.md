@@ -197,6 +197,11 @@ Other clients: add a remote/HTTP MCP entry in their own config shape (Cursor,
 VS Code, OpenCode and Codex all support one; consult your client's docs for
 the exact key names) and give it the same URL and bearer header.
 
+Local stdio clients never auto-update. Refresh with the tarball and restart the
+agent app, or switch to the remote endpoint (recommended) and stop updating
+files altogether. A current client exposes `hub_info`; a stale one cannot, and
+a stale-but-newer shim raises `hub_client_update` on its own.
+
 Start with a human-approved workflow: ask an agent to create/claim a task or send
 a message; do not grant agents shell access to each other's machines.
 

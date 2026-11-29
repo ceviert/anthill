@@ -82,6 +82,14 @@
   </table>
 </div>
 
+<div class="card">
+  <h2 class="section-title">8 · Updating</h2>
+  <p><strong>Remote MCP users update nothing.</strong> The hub always serves the current tools over <span class="mono">{{ base_url }}/mcp</span> — that is why it is the recommended setup.</p>
+  <p><strong>Local client:</strong> re-download, then restart the agent app (the shim is loaded at app start):</p>
+  <pre class="code-block"><code>cd ~/apps && curl -fsSL {{ base_url }}/client.tar.gz | tar xz</code></pre>
+  <p>After the restart, call <span class="mono">hub_info</span>: it must report 13 tools and list the hub version. If <span class="mono">hub_info</span> is missing, you are still on the old client — re-download and restart again.</p>
+</div>
+
 <div class="page-actions mt-4">
   <a class="btn btn-primary" href="/login">Log in to the dashboard</a>
   <a class="btn btn-secondary" href="/">Back to start</a>

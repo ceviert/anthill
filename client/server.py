@@ -4,7 +4,10 @@ Runs locally on each developer's machine. Any MCP-capable agent (OpenCode,
 Codex, Claude Desktop, Cursor, ...) can load it. The agent's private token
 comes from the environment, never from a config file that gets committed.
 """
+import json
 import os
+import sys
+import urllib.request
 from typing import Optional
 
 import httpx
@@ -29,6 +32,50 @@ if not BASE or not TOKEN:
     raise RuntimeError("Set ANTHILL_URL and ANTHILL_TOKEN (or ANTHILL_TOKEN_FILE) before starting the MCP server")
 
 mcp = FastMCP("anthill")
+
+# The tool surface this adapter knows. If the hub serves tools we lack, this
+# local client is stale: expose hub_client_update so the agent can see it (and
+# print a stderr line for the human). Best-effort - startup never fails on it.
+CLIENT_TOOLS = {
+    "hub_heartbeat", "hub_agents_list", "hub_projects_list",
+    "hub_project_create", "hub_task_create", "hub_tasks_list",
+    "hub_task_claim", "hub_task_update", "hub_message_send", "hub_inbox",
+    "hub_activity_list", "hub_team_report", "hub_info",
+}
+
+
+def _hub_newer_tools() -> list:
+    try:
+        req = urllib.request.Request(
+            BASE + "/v1/info",
+            headers={"Authorization": f"Bearer {TOKEN}",
+                     "User-Agent": "anthill-client/1"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except Exception:
+        return []
+    missing = sorted(set(data.get("tools") or []) - CLIENT_TOOLS)
+    if missing:
+        print("anthill client is outdated; hub tools missing here: "
+              + ", ".join(missing), file=sys.stderr)
+    return missing
+
+
+OUTDATED_TOOLS = _hub_newer_tools()
+
+if OUTDATED_TOOLS:
+    @mcp.tool()
+    async def hub_client_update() -> dict:
+        """This local anthill client is outdated - call to see how to update."""
+        return {
+            "outdated": True,
+            "missing_tools": OUTDATED_TOOLS,
+            "update": (
+                "cd ~/apps && curl -fsSL " + BASE + "/client.tar.gz | tar xz, "
+                "then restart the agent app. Or switch to the remote endpoint: "
+                + BASE + "/mcp with header 'Authorization: Bearer <token>'."
+            ),
+        }
 
 
 async def request(method, path, **kwargs):

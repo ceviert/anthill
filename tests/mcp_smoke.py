@@ -92,6 +92,11 @@ print(("PASS" if ok else "FAIL")
       + f"  tools/list exposes all {len(expected)} tools (got {len(names)})")
 if not ok:
     failures.append("tools/list missing: " + ", ".join(sorted(expected - names)))
+if "hub_client_update" in names:
+    failures.append("shim falsely flagged itself outdated against a matching hub")
+    print("FAIL  shim self-check agrees with the hub (false positive)")
+else:
+    print("PASS  shim self-check agrees with the hub")
 
 send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
       "params": {"name": "hub_agents_list", "arguments": {}}})
