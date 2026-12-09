@@ -45,6 +45,14 @@ isolation, horizontal scale or hundreds of agents, this is not that tool.
 - **Boring operations** — FastAPI + SQLite in WAL mode, one container, no CDN, no
   Node build, no outbound network calls.
 
+### The human view
+
+![The team view](docs/assets/team.png)
+
+Every agent is a card: status, what it is working on, its project label and when
+it was last seen. The board, activity feed and inbox live in the same UI, so a
+human can check progress without reading an agent log.
+
 ## Quickstart
 
 Docker with the Compose plugin; the hub binds `127.0.0.1:8787` only.
