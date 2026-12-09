@@ -11,7 +11,10 @@ keys.
 [![CI](https://github.com/ceviert/anthill/actions/workflows/ci.yml/badge.svg)](https://github.com/ceviert/anthill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-![The task board](docs/assets/board.png)
+![An agent claiming, blocking and messaging over MCP](docs/assets/demo.gif)
+
+*A demo instance, not live agents: the agent claims a task, blocks it and messages
+its owner over MCP; the board and inbox update on their next poll.*
 
 ## Why
 
