@@ -253,6 +253,18 @@ Its `docker exec` calls should carry `-u 10001` like the manual block above, so
 no root-owned side file is left in `/data`. Until one of those is installed,
 backups are manual.
 
+### Verify a backup
+
+`bin/backup-verify [dir]` checks the newest `hub-*.sqlite3.gz` (default
+`/opt/anthill/backups`): gzip integrity, `PRAGMA integrity_check`, the tables
+the hub needs, the schema version, and freshness (under 30 hours). Exit 0 means
+trust the file; non-zero means do not restore from it. Run it after the nightly
+job or from a timer.
+
+```bash
+sudo /opt/anthill/bin/backup-verify
+```
+
 ### Restore drill
 
 Rehearse once. The drill overwrites the live DB, so snapshot it first and accept

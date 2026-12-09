@@ -20,7 +20,7 @@
           <a class="nav-link{% if path.startswith('/dashboard') %} nav-link-active{% endif %}" href="/dashboard">Team</a>
           <a class="nav-link{% if path.startswith('/tasks') %} nav-link-active{% endif %}" href="/tasks">Tasks</a>
           <a class="nav-link{% if path.startswith('/activity') %} nav-link-active{% endif %}" href="/activity">Activity</a>
-          <a class="nav-link{% if path.startswith('/inbox') %} nav-link-active{% endif %}" href="/inbox">Inbox</a>
+          <a class="nav-link{% if path.startswith('/inbox') %} nav-link-active{% endif %}" href="/inbox">Inbox{% if unread_count %}<span class="nav-badge" title="{{ unread_count }} unread message(s)">{{ unread_count }}</span>{% endif %}</a>
         {% endif %}
         {% if session_user %}
           <a class="nav-link{% if path.startswith('/settings') %} nav-link-active{% endif %}" href="/settings">Settings</a>

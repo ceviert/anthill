@@ -436,20 +436,25 @@ else:
     send_location = send_headers.get("Location", "")
     status_after, after_body, _, _ = fetch(agent_op, "GET", "/inbox")
     card = article_with(after_body, inbox_subject)
+    has_nav_badge = "nav-badge" in after_body
     check("13b web inbox sends a message to the selected agent",
           status_send in (302, 303) and send_location.endswith("/inbox")
-          and status_after == 200 and bool(card) and "unread" in card,
+          and status_after == 200 and bool(card) and "unread" in card
+          and has_nav_badge,
           f"post={status_send} location={send_location!r} "
-          f"card={bool(card)} unread={'unread' in card}")
+          f"card={bool(card)} unread={'unread' in card} "
+          f"nav_badge={has_nav_badge}")
 
     status_read, _, _, read_headers = fetch(agent_op, "POST", "/inbox/read", {})
     status_read_page, read_body, _, _ = fetch(agent_op, "GET", "/inbox")
     read_card = article_with(read_body, inbox_subject)
+    badge_gone = "nav-badge" not in read_body
     check("13c mark-all-read clears the unread badge",
           status_read in (302, 303) and status_read_page == 200
-          and (not read_card or "unread" not in read_card),
+          and (not read_card or "unread" not in read_card) and badge_gone,
           f"read={status_read} location={read_headers.get('Location')!r} "
-          f"card={bool(read_card)} unread={'unread' in read_card}")
+          f"card={bool(read_card)} unread={'unread' in read_card} "
+          f"badge_gone={badge_gone}")
 
 # 14a-14d. Admin confirmation pages, rotation and the audit trail. The suite's
 # own agent is rotated, never revoked: rotation keeps the agent id, so the exit

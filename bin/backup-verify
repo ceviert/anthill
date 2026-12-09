@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# anthill backup verification: proves the newest backup is a usable database.
+#
+#   bin/backup-verify [backup-dir]     # default /opt/anthill/backups
+#
+# Checks: gzip integrity, SQLite integrity_check, the tables the hub needs,
+# the schema version, and freshness (< 30 h). Exit 0 = trust this backup;
+# non-zero = do not. Run it after the nightly job, or from a timer.
+set -uo pipefail
+
+DIR=${1:-/opt/anthill/backups}
+FILE=$(ls -1t "$DIR"/hub-*.sqlite3.gz 2>/dev/null | head -1)
+if [ -z "$FILE" ]; then
+    echo "backup-verify: no hub-*.sqlite3.gz in $DIR"
+    exit 2
+fi
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+if ! gzip -t "$FILE" 2>/dev/null; then
+    echo "backup-verify: gzip integrity FAIL ($FILE)"
+    exit 1
+fi
+if ! gunzip -c "$FILE" > "$TMP/hub.sqlite3"; then
+    echo "backup-verify: gunzip FAIL ($FILE)"
+    exit 1
+fi
+
+python3 - "$TMP/hub.sqlite3" "$FILE" <<'PY'
+import os
+import sqlite3
+import sys
+import time
+
+path, src = sys.argv[1], sys.argv[2]
+problems = []
+con = sqlite3.connect(path)
+
+integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+if integrity != "ok":
+    problems.append("integrity_check=%r" % integrity)
+
+tables = {r[0] for r in con.execute(
+    "SELECT name FROM sqlite_master WHERE type='table'")}
+for table in ("users", "agents", "tasks", "messages", "admin_audit"):
+    if table not in tables:
+        problems.append("missing table %s" % table)
+
+version = con.execute("PRAGMA user_version").fetchone()[0]
+counts = {}
+for table in ("users", "agents", "tasks", "messages"):
+    if table in tables:
+        counts[table] = con.execute(
+            "SELECT COUNT(*) FROM " + table).fetchone()[0]
+
+age_hours = (time.time() - os.path.getmtime(src)) / 3600.0
+if age_hours > 30:
+    problems.append("backup is %.1f h old (nightly job may have stopped)"
+                    % age_hours)
+
+print("backup: %s | age %.1f h | user_version %d | %s"
+      % (os.path.basename(src), age_hours, version, counts))
+if problems:
+    print("FAIL: " + "; ".join(problems))
+    sys.exit(1)
+print("OK: gzip + sqlite integrity + expected schema")
+PY

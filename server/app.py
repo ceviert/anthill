@@ -913,6 +913,13 @@ def _inbox(agent_id: str, unread_only: bool) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _unread_count(agent_id: str) -> int:
+    with db() as c:
+        return c.execute(
+            "SELECT COUNT(*) FROM messages WHERE recipient=? AND read_at IS NULL",
+            (agent_id,)).fetchone()[0]
+
+
 def _mark_read(agent_id: str, ids: Optional[list[str]]) -> dict:
     if ids and len(ids) > 200:
         raise HTTPException(400, "Too many message ids (max 200)")
@@ -1578,6 +1585,33 @@ MCP_TOOLS = [
 ]
 
 
+_MCP_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False,
+                  "idempotentHint": True, "openWorldHint": False}
+_MCP_WRITE = {"readOnlyHint": False, "destructiveHint": False,
+              "idempotentHint": False, "openWorldHint": False}
+_MCP_WRITE_IDEMPOTENT = {"readOnlyHint": False, "destructiveHint": False,
+                         "idempotentHint": True, "openWorldHint": False}
+# Every tool carries the four hints explicitly: hosts can warn before a call
+# and directory scanners reject tools where a hint is missing or non-boolean.
+_MCP_ANNOTATIONS = {
+    "hub_heartbeat": _MCP_WRITE_IDEMPOTENT,
+    "hub_agents_list": _MCP_READ_ONLY,
+    "hub_projects_list": _MCP_READ_ONLY,
+    "hub_project_create": _MCP_WRITE,
+    "hub_task_create": _MCP_WRITE,
+    "hub_tasks_list": _MCP_READ_ONLY,
+    "hub_task_claim": _MCP_WRITE_IDEMPOTENT,
+    "hub_task_update": _MCP_WRITE_IDEMPOTENT,
+    "hub_message_send": _MCP_WRITE,
+    "hub_inbox": _MCP_WRITE_IDEMPOTENT,
+    "hub_activity_list": _MCP_READ_ONLY,
+    "hub_team_report": _MCP_READ_ONLY,
+    "hub_info": _MCP_READ_ONLY,
+}
+for _tool in MCP_TOOLS:
+    _tool["annotations"] = _MCP_ANNOTATIONS[_tool["name"]]
+
+
 def _hub_info() -> dict:
     return {"name": MCP_SERVER_NAME, "version": app.version,
             "tools": [t["name"] for t in MCP_TOOLS],
@@ -2016,6 +2050,10 @@ def _render(request: Request, template: str, *, status_code: int = 200, **ctx):
                "is_admin": _is_admin(request),
                "session_user": request.session.get("username")}
     context.update(ctx)
+    current_agent = context.get("agent")
+    if current_agent:
+        # Nav badge: unread messages for the signed-in agent's inbox.
+        context["unread_count"] = _unread_count(current_agent["id"])
     return templates.TemplateResponse(request, template, context, status_code=status_code)
 
 

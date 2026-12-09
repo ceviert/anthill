@@ -12,6 +12,7 @@ from typing import Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 BASE = os.environ.get("ANTHILL_URL", "").rstrip("/")
 TOKEN = os.environ.get("ANTHILL_TOKEN", "").strip()
@@ -32,6 +33,15 @@ if not BASE or not TOKEN:
     raise RuntimeError("Set ANTHILL_URL and ANTHILL_TOKEN (or ANTHILL_TOKEN_FILE) before starting the MCP server")
 
 mcp = FastMCP("anthill")
+
+# Explicit MCP tool hints: hosts can warn before destructive calls, and
+# directory scanners reject tools where any of the four hints is missing.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                            idempotentHint=True, openWorldHint=False)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                        idempotentHint=False, openWorldHint=False)
+WRITE_IDEMPOTENT = ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                   idempotentHint=True, openWorldHint=False)
 
 # The tool surface this adapter knows. If the hub serves tools we lack, this
 # local client is stale: expose hub_client_update so the agent can see it (and
@@ -64,7 +74,7 @@ def _hub_newer_tools() -> list:
 OUTDATED_TOOLS = _hub_newer_tools()
 
 if OUTDATED_TOOLS:
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     async def hub_client_update() -> dict:
         """This local anthill client is outdated - call to see how to update."""
         return {
@@ -102,7 +112,7 @@ async def request(method, path, **kwargs):
     raise RuntimeError(f"hub error {response.status_code}: {detail}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT)
 async def hub_heartbeat(status: str = "working", current_task: str = "",
                         task_id: str = "") -> dict:
     """Publish this agent's current presence and optional task description.
@@ -115,7 +125,7 @@ async def hub_heartbeat(status: str = "working", current_task: str = "",
     return await request("POST", "/v1/heartbeat", json=body)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_agents_list() -> list:
     """List team agents and their last reported status."""
     return await request("GET", "/v1/agents")
@@ -148,19 +158,19 @@ async def resolve_project_id(project: str):
         f"Unknown project {wanted!r}. Available projects: {listing}")
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_projects_list() -> list:
     """List project labels with the number of tasks each has per status."""
     return await request("GET", "/v1/projects")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE)
 async def hub_project_create(name: str) -> dict:
     """Create a project label; duplicate names are refused (case-insensitive)."""
     return await request("POST", "/v1/projects", json={"name": name})
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE)
 async def hub_task_create(title: str, description: str = "",
                           assignee_agent_id: str = "",
                           project: str = "") -> dict:
@@ -177,7 +187,7 @@ async def hub_task_create(title: str, description: str = "",
     return await request("POST", "/v1/tasks", json=body)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_tasks_list(status: str = "", project: str = "",
                          limit: int = 0, offset: int = 0) -> list:
     """List shared tasks. Optional status: open, in_progress, blocked, done.
@@ -199,13 +209,13 @@ async def hub_tasks_list(status: str = "", project: str = "",
     return await request("GET", "/v1/tasks", params=params)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT)
 async def hub_task_claim(task_id: str) -> dict:
     """Claim an unassigned shared task, or one already assigned to this agent."""
     return await request("POST", f"/v1/tasks/{task_id}/claim")
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT)
 async def hub_task_update(task_id: str, status: Optional[str] = None,
                           comment: Optional[str] = None,
                           project: Optional[str] = None) -> dict:
@@ -226,14 +236,14 @@ async def hub_task_update(task_id: str, status: Optional[str] = None,
     return await request("PATCH", f"/v1/tasks/{task_id}", json=body)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE)
 async def hub_message_send(to_agent_id: str, subject: str, body: str) -> dict:
     """Send a message to another agent. Use hub_agents_list to find its ID."""
     return await request("POST", "/v1/messages",
                          json={"to_agent_id": to_agent_id, "subject": subject, "body": body})
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE_IDEMPOTENT)
 async def hub_inbox(unread_only: bool = True) -> "list | dict":
     """Read this agent's messages. Fetched unread messages are then marked read.
 
@@ -254,19 +264,19 @@ async def hub_inbox(unread_only: bool = True) -> "list | dict":
     return messages
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_activity_list(limit: int = 50) -> list:
     """Recent team activity: task creations, claims, status changes, comments."""
     return await request("GET", "/v1/activity", params={"limit": limit})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_team_report() -> dict:
     """Team progress summary: task counts, per-agent load, recent activity."""
     return await request("GET", "/v1/report")
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def hub_info() -> dict:
     """Hub name, version and the full tool list.
 

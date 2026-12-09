@@ -163,6 +163,18 @@ summary:focus-visible {
   text-decoration: none;
 }
 
+.nav-badge {
+  display: inline-block;
+  margin-left: var(--sp-1);
+  padding: 0 var(--sp-2);
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--bg, #14161a);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  vertical-align: middle;
+}
+
 .nav-link-active {
   color: var(--accent);
   border-bottom-color: var(--accent);
